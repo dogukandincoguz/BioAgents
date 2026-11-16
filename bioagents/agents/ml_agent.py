@@ -11,10 +11,12 @@ from smolagents import CodeAgent
 from bioagents.llms.adapters import LangChainModelAdapter
 from bioagents.llms.llm_provider import get_llm
 from bioagents.prompts.prompt_loader import load_prompt
+from bioagents.prompts.tool_context import apply_tool_context
 from bioagents.sandbox.coder_executor import create_executor
 from bioagents.sandbox.coder_helpers import (
     DEFAULT_ML_IMPORTS,
     append_code_agent_status_footer,
+    append_completion_marker,
     build_task_with_output_dir,
     collect_code_agent_run_telemetry,
     extract_available_data,
@@ -23,7 +25,7 @@ from bioagents.sandbox.coder_helpers import (
     format_coder_result,
 )
 from bioagents.sandbox.time_budget import set_recovery_roots
-from bioagents.tools.smol_tool_wrappers import ToolUniverseExecuteTool, ToolUniverseSearchTool
+from bioagents.tools.selected_runtime import bind_agent_node, code_agent_tools
 
 logger = logging.getLogger("BioAgents")
 
@@ -46,8 +48,7 @@ def create_ml_agent(
     Returns:
         A CodeAgent instance that can generate and execute Python code via Jupyter notebooks
     """
-    if tools is None:
-        tools = [ToolUniverseSearchTool(), ToolUniverseExecuteTool()]
+    tools = code_agent_tools(tools)
 
     if additional_imports is None:
         additional_imports = DEFAULT_ML_IMPORTS
@@ -57,7 +58,7 @@ def create_ml_agent(
     executor = create_executor("ml", additional_imports)
 
     # Escape Jinja2 template syntax in instructions to avoid conflicts
-    escaped_instructions = ML_AGENT_PROMPT.replace("{", "{{").replace("}", "}}")
+    escaped_instructions = apply_tool_context(load_prompt("ml_agent"))
 
     from bioagents.sandbox.coder_helpers import PermissiveList
 
@@ -72,6 +73,17 @@ def create_ml_agent(
     )
 
     return agent
+
+
+def _delivered_final_answer(agent: Any) -> bool:
+    meta = getattr(agent, "_last_execution_meta", None)
+    if isinstance(meta, dict):
+        return bool(meta.get("delivered_final_answer"))
+    agent_memory = getattr(agent, "memory", None)
+    steps = getattr(agent_memory, "steps", None)
+    if isinstance(steps, list):
+        return any(getattr(step, "is_final_answer", False) for step in steps)
+    return False
 
 
 def _subagent_step_kwargs(agent: Any) -> dict[str, Any]:
@@ -163,6 +175,9 @@ def create_ml_node(agent: CodeAgent) -> Callable:
 
             logger.info("Extracted %d execution steps", len(execution_steps))
 
+            if _delivered_final_answer(agent) and not content.startswith("Error in "):
+                content = append_completion_marker(content)
+
             structured = {
                 "model_result": {
                     "summary": content,
@@ -203,4 +218,4 @@ def create_ml_node(agent: CodeAgent) -> Callable:
                 ],
             }
 
-    return ml_node
+    return bind_agent_node(ml_node)
