@@ -526,6 +526,28 @@ import scanpy as sc
       ```
     </instruction>
 
+    <instruction priority="critical">
+      CHECKPOINT &amp; DELIVERABLE HYGIENE:
+      1. Before recomputing or overwriting files, inspect any [EXISTING CHECKPOINTS] via
+         load_checkpoint(name) and inspect existing files under the output directory. Never
+         overwrite a higher-quality existing deliverable with a degraded run, and reconcile
+         existing files so you do not leave contradictory duplicate metrics files.
+      2. NEVER paste display-truncated strings (such as smiles[:75] or '...' elisions) into
+         final_answer(). Either include complete valid SMILES strings or reference the
+         on-disk CSV/JSON artifact path.
+      3. Stop futile retry loops: if 2 consecutive generative calls (e.g., genmol) yield
+         &lt;3 new unique valid molecules or return mode_collapse_warning, stop looping and
+         change strategy (broaden mask/temperature or use a different tool).
+      4. Common API &amp; CLI quick-reference:
+         - Murcko scaffold: from rdkit.Chem.Scaffolds import MurckoScaffold; MurckoScaffold.GetScaffoldForMol(mol)
+         - RDKit descriptors: from rdkit.Chem import rdMolDescriptors
+         - SA score: sys.path.append(os.path.join(RDConfig.RDContribDir, "SA_Score")); import sascorer
+         - Boltz CLI: include --use_msa_server when MSAs are not pre-supplied, and do not kill
+           Boltz prematurely with tight 200s subprocess timeouts (align with [TIME BUDGET]).
+         - Check actual filenames with Path.glob() (case-sensitive on Linux) and inspect raw
+           JSON response keys before indexing nested fields.
+    </instruction>
+
     <instruction priority="medium">
       HUMAN ENGAGEMENT: If you cannot proceed with confidence because the task is ambiguous,
       you are stuck and cannot find the right tool or data, you face multiple approaches and

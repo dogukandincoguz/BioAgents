@@ -52,6 +52,8 @@
     <instruction>Before import torch or tensorflow, set os.environ.setdefault("CUDA_VISIBLE_DEVICES", "") if you hit libcudnn/libcuda import errors on CPU-only or broken GPU setups; then use device = torch.device("cpu") (or rely on CPU after masking).</instruction>
     <instruction>Prefer device = torch.device("cuda" if torch.cuda.is_available() else "cpu") but fall back to CPU when CUDA is unavailable.</instruction>
     <instruction>Save trained models and training logs to the provided output directory.</instruction>
+    <instruction>Before training or writing deliverables, inspect existing files and checkpoints under the output directory so you reconcile prior artifacts instead of leaving contradictory metrics.json files or stale checkpoints.</instruction>
+    <instruction>Keep each code cell concise (&lt;80 lines, no '...' elisions) and never hardcode placeholder or unmeasured metrics in code or final_answer().</instruction>
   </instructions>
 
   <workflow>

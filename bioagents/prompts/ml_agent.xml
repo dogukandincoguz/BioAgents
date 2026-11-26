@@ -51,6 +51,8 @@
     <instruction>Each step must be self-contained (include imports in that step).</instruction>
     <instruction>If the task requires Deep Learning (Neural Networks, Transformers, GNNs), mention that the DL Agent might be more suitable, but proceed if requested.</instruction>
     <instruction>Save all generated plots and models to the provided output directory.</instruction>
+    <instruction>Before recomputing or writing deliverables, inspect existing files and checkpoints in the output directory via load_checkpoint() so you do not overwrite better results or leave contradictory metrics files.</instruction>
+    <instruction>Keep each code cell concise (&lt;80 lines, no '...' elisions) and guard nullable CSV fields with pd.notna() before casting to int().</instruction>
   </instructions>
 
   <workflow>

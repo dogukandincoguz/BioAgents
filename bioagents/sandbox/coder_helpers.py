@@ -213,7 +213,46 @@ def build_task_with_output_dir(
 
         task += f"\n\nIMPORTANT: Save all output files (images, data files, CSV, JSON, etc.) to this directory: {output_path_str}"
 
+        existing_files: list[str] = []
+        with contextlib.suppress(OSError):
+            for p in sorted(output_path.rglob("*")):
+                if p.is_file():
+                    with contextlib.suppress(OSError):
+                        rel = p.relative_to(output_path)
+                        existing_files.append(f"- {rel} ({p.stat().st_size:,} bytes)")
+                if len(existing_files) >= 20:
+                    break
+        if existing_files:
+            task += (
+                "\n\n[EXISTING OUTPUT FILES]\n"
+                "Inspect and reconcile these pre-existing files before overwriting deliverables "
+                "or writing new metrics files:\n" + "\n".join(existing_files)
+            )
+
+    with contextlib.suppress(Exception):
+        from bioagents.sandbox.checkpoint import describe_checkpoints
+
+        checkpoints = describe_checkpoints()
+        if checkpoints:
+            task += (
+                "\n\n[EXISTING CHECKPOINTS]\n"
+                "Call load_checkpoint(name) before recomputing: " + ", ".join(checkpoints[:20])
+            )
+
     return task
+
+
+_TRUNCATED_SMILES_RE = re.compile(r"[CNOSPFIBrcnosp=#@\(\)\[\]0-9/\\]{20,}(?:\.\.\.|…)")
+
+
+def _has_truncated_smiles(text: str) -> bool:
+    """Detect display-truncated SMILES strings (e.g. smiles[:75] + '...') in text (#102)."""
+    if not text or ("..." not in text and "…" not in text):
+        return False
+    lowered = text.lower()
+    if "smiles" not in lowered:
+        return False
+    return bool(_TRUNCATED_SMILES_RE.search(text))
 
 
 def format_coder_result(result: Any, *, delivered_final_answer: bool = True) -> str:
@@ -246,9 +285,8 @@ def format_coder_result(result: Any, *, delivered_final_answer: bool = True) -> 
 
     if not final_answer:
         output = getattr(result, "output", None)
-        return str(output) if output else str(result)
-
-    if isinstance(final_answer, dict):
+        formatted = str(output) if output else str(result)
+    elif isinstance(final_answer, dict):
         lines = ["Task completed successfully.\n"]
         for key, value in final_answer.items():
             formatted_key = key.replace("_", " ").title()
@@ -258,9 +296,17 @@ def format_coder_result(result: Any, *, delivered_final_answer: bool = True) -> 
                 lines.append(f"- **{formatted_key}**: `{value}`")
             else:
                 lines.append(f"- **{formatted_key}**:\n{value}")
-        return "\n".join(lines)
+        formatted = "\n".join(lines)
+    else:
+        formatted = f"Task completed successfully.\n\nFinal answer: {final_answer}"
 
-    return f"Task completed successfully.\n\nFinal answer: {final_answer}"
+    if _has_truncated_smiles(formatted):
+        formatted += (
+            "\n\n[WARNING: Display-truncated SMILES detected in the summary text above. "
+            "Use the complete, untruncated SMILES from the on-disk CSV/JSON artifact rather "
+            "than sliced preview strings.]"
+        )
+    return formatted
 
 
 def collect_code_agent_run_telemetry(agent: Any) -> dict[str, bool]:
