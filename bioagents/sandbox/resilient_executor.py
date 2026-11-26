@@ -179,10 +179,9 @@ class ResilientKernelMixin:
         # tools after restart. Setup has its own bounded recovery budget.
         self._raw_execute(self.setup_code(), timeout=CELL_SETUP_TIMEOUT_SEC)
 
-    def _final_answer_defined(self) -> bool:
-        probe = self._raw_execute(
-            "print('final_answer' in globals())", timeout=CELL_SETUP_TIMEOUT_SEC
-        )
+    def _final_answer_defined(self, timeout: float | None = None) -> bool:
+        probe_timeout = CELL_SETUP_TIMEOUT_SEC if timeout is None else timeout
+        probe = self._raw_execute("print('final_answer' in globals())", timeout=probe_timeout)
         return "True" in (probe.logs or "")
 
     def _ensure_session(self) -> None:
@@ -190,7 +189,26 @@ class ResilientKernelMixin:
         if not self._tools_code:
             return  # send_tools not called yet: nothing to restore
         try:
-            if self._final_answer_defined():
+            try:
+                defined = self._final_answer_defined()
+            except TimeoutError:
+                # A transient 30s probe timeout under heavy CPU/GPU load must not
+                # wipe a healthy kernel and blame the user's cell (issue #92).
+                if not self._kernel_alive():
+                    self._recover_kernel()
+                    return
+                retry_timeout = max(CELL_SETUP_TIMEOUT_SEC * 2.0, 60.0)
+                logger.warning(
+                    "Sandbox session probe timed out after %gs on a live kernel; retrying once (%gs).",
+                    CELL_SETUP_TIMEOUT_SEC,
+                    retry_timeout,
+                )
+                try:
+                    defined = self._final_answer_defined(timeout=retry_timeout)
+                except TimeoutError:
+                    self._recover_kernel()
+                    return
+            if defined:
                 return
             self.kernel_restarts += 1
             self.logger.log("final_answer missing from kernel namespace; restoring agent setup")
@@ -397,7 +415,7 @@ class ResilientDockerExecutor(ResilientKernelMixin, DockerExecutor):
         )
         try:
             self._raw_execute(self._variables_code, timeout=CELL_SETUP_TIMEOUT_SEC)
-        except (KernelGoneError, GatewayUnreachableError, KernelRestartedError):
+        except (KernelGoneError, GatewayUnreachableError, KernelRestartedError, TimeoutError):
             self._recover_kernel()  # setup_code() replays the variables on the new kernel
 
     def run_code_raise_errors(self, code: str) -> CodeOutput:
