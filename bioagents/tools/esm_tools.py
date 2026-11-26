@@ -402,6 +402,7 @@ def score_mutations_esm(
         "scoring_method": SCORING_METHODS[method],
         "interpretation": "More negative = more deleterious / lower predicted fitness.",
         "sequence_length": len(seq),
+        "sequence_preview": f"{seq[:10]}...{seq[-10:]}" if len(seq) > 25 else seq,
         "num_scored": len(scored),
         "mutations": scored,
         "ranked_worst": [r["mutation"] for r in ranked],
@@ -551,6 +552,7 @@ def saturation_scan_esm(
             "fitness_ratio in the CSV = exp(score) = P(mutant)/P(wild-type)."
         ),
         "sequence_length": len(seq),
+        "sequence_preview": f"{seq[:10]}...{seq[-10:]}" if len(seq) > 25 else seq,
         "positions_scanned": wanted,
         "num_variants": len(scored),
         "worst_variants": sorted(scored, key=lambda r: r["score"])[:top_n],

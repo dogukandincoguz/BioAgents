@@ -335,6 +335,7 @@ def download_structure_file(
         from pathlib import Path
 
         if pdb_id:
+            pdb_id = pdb_id.strip().upper()
             if file_format == "pdb":
                 url = f"https://files.rcsb.org/download/{pdb_id}.pdb"
                 filename = f"{pdb_id}.pdb"
@@ -343,6 +344,7 @@ def download_structure_file(
                 filename = f"{pdb_id}.cif"
             source = "RCSB PDB"
         elif uniprot_id:
+            uniprot_id = uniprot_id.strip().upper()
             if file_format == "pdb":
                 url = f"https://alphafold.ebi.ac.uk/files/AF-{uniprot_id}-F1-model_v6.pdb"
                 filename = f"AF-{uniprot_id}-F1-model_v6.pdb"
@@ -351,11 +353,18 @@ def download_structure_file(
                 filename = f"AF-{uniprot_id}-F1-model_v6.cif"
             source = "AlphaFold DB"
         elif url:
+            url = url.strip()
             filename = url.split("/")[-1]
             source = "Custom URL"
         else:
             return json.dumps(
-                {"status": "error", "message": "Must provide either pdb_id, uniprot_id, or url"}
+                {
+                    "status": "error",
+                    "message": (
+                        "Must provide either pdb_id, uniprot_id, or url "
+                        "(e.g., pdb_id='1FIN' for RCSB PDB or uniprot_id='P24941' for AlphaFold DB)."
+                    ),
+                }
             )
 
         response = requests.get(url, timeout=60)

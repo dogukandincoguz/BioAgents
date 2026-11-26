@@ -149,7 +149,74 @@ def _defer_tool_batch(calls: list, blocked_index: int, denial: ToolMessage) -> d
     return {"messages": messages}
 
 
+_MAX_TOOL_NAME_LEN = 120
+
+
+def _is_malformed_tool_name(raw_name: str, bound_tool_names: set[str]) -> bool:
+    """Detect concatenated multi-call blobs or prose emitted inside a tool name (#101)."""
+    if not raw_name or raw_name in bound_tool_names:
+        return False
+    if len(raw_name) > _MAX_TOOL_NAME_LEN:
+        return True
+    if "\n" in raw_name or any(ch in raw_name for ch in ("(", ")", "{", "}")):
+        return True
+    if " " in raw_name:
+        first_tok = re.split(r"[<\s>]", raw_name, maxsplit=1)[0].strip()
+        if first_tok not in bound_tool_names:
+            return True
+    return False
+
+
+def _malformed_name_denial(input: Any, bound_tool_names: set[str]) -> dict | None:
+    """Reject malformed multi-call/prose tool names before mutating or dispatching (#101)."""
+    if isinstance(input, list):
+        if input and isinstance(input[-1], dict) and input[-1].get("type") == "tool_call":
+            raw_calls = input
+        else:
+            last = input[-1] if input else None
+            raw_calls = last.tool_calls if isinstance(last, AIMessage) else []
+    else:
+        messages = (
+            input.get("messages", []) if isinstance(input, dict) else getattr(input, "messages", [])
+        )
+        last = messages[-1] if messages else None
+        raw_calls = last.tool_calls if isinstance(last, AIMessage) else []
+
+    if not isinstance(raw_calls, list):
+        return None
+    for index, call in enumerate(raw_calls):
+        if not isinstance(call, dict):
+            continue
+        raw_name = str(call.get("name") or "").strip()
+        if _is_malformed_tool_name(raw_name, bound_tool_names):
+            preview = raw_name[:80] + ("..." if len(raw_name) > 80 else "")
+            denial = ToolMessage(
+                content=json.dumps(
+                    {
+                        "status": "error",
+                        "error_code": "malformed_tool_name",
+                        "tool_name": preview,
+                        "message": (
+                            f"Malformed tool name '{preview}'. Emit ONE exact bare tool name per "
+                            "tool call (no prose, newlines, parentheses, or concatenated calls) "
+                            "and pass parameters in the structured arguments object."
+                        ),
+                        "execution_state": "not_started",
+                        "retryable": False,
+                    }
+                ),
+                name=preview,
+                tool_call_id=call.get("id") or str(uuid.uuid4()),
+                status="error",
+            )
+            return _defer_tool_batch(raw_calls, index, denial)
+    return None
+
+
 def _selection_denial(input: Any, selection, tool_names: set[str]) -> dict | None:
+    malformed = _malformed_name_denial(input, tool_names)
+    if malformed is not None:
+        return malformed
     from bioagents.tools.tool_selection import unavailable_tool
 
     calls = _requested_calls(input)

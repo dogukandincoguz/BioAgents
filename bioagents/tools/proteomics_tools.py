@@ -11,40 +11,56 @@ from langchain_core.tools import tool
 logger = logging.getLogger(__name__)
 
 
+def _fasta_matches_query(fasta: str, query_id: str) -> bool:
+    """Verify a fallback FASTA header actually matches at least one query token (#101).
+
+    Prevents broad UniProt free-text fallback searches on fabricated IDs (e.g.
+    ``A35R_MPXV``) from silently returning an unrelated organism/protein.
+    """
+    header = fasta.splitlines()[0].upper() if fasta else ""
+    if not header.startswith(">"):
+        return False
+    tokens = [tok.upper() for tok in re.split(r"[\s_\-]+", query_id.strip()) if len(tok) >= 2]
+    if not tokens:
+        return False
+    return any(tok in header for tok in tokens)
+
+
 def _search_uniprot_fasta_fallback(query_id: str) -> str | None:
     """Fallback search when direct UniProtKB accession fetch fails."""
     query = re.sub(r"[_]+", " ", query_id).strip()
     if not query:
         return None
 
-    try:
-        resp = requests.get(
-            "https://rest.uniprot.org/uniprotkb/search",
-            params={"query": query, "format": "fasta", "size": "1"},
-            timeout=15,
-        )
-        status = getattr(resp, "status_code", None)
-        text = resp.text if isinstance(getattr(resp, "text", None), str) else ""
-        if status == 200 and text.strip().startswith(">"):
-            return text.strip()
-    except requests.RequestException as exc:
-        logger.debug("UniProt text fallback search failed for %s: %s", query_id, exc)
-
     tokens = query.split()
+    queries_to_try: list[str] = []
     if len(tokens) >= 2:
+        queries_to_try.append(f"gene:{tokens[0]} AND {' '.join(tokens[1:])}")
+        queries_to_try.append(query)
+    else:
+        queries_to_try.append(f"gene_exact:{query} AND reviewed:true")
+        queries_to_try.append(f"id:{query}")
+
+    for q in queries_to_try:
         try:
-            gene_query = f"gene:{tokens[0]} AND {' '.join(tokens[1:])}"
             resp = requests.get(
                 "https://rest.uniprot.org/uniprotkb/search",
-                params={"query": gene_query, "format": "fasta", "size": "1"},
+                params={"query": q, "format": "fasta", "size": "1"},
                 timeout=15,
             )
             status = getattr(resp, "status_code", None)
             text = resp.text if isinstance(getattr(resp, "text", None), str) else ""
             if status == 200 and text.strip().startswith(">"):
-                return text.strip()
+                candidate = text.strip()
+                if _fasta_matches_query(candidate, query_id):
+                    return candidate
+                logger.warning(
+                    "Discarding unrelated UniProt fallback hit for '%s': %s",
+                    query_id,
+                    candidate.splitlines()[0][:120],
+                )
         except requests.RequestException as exc:
-            logger.debug("UniProt gene fallback search failed for %s: %s", query_id, exc)
+            logger.debug("UniProt fallback search failed for %s (%s): %s", query_id, q, exc)
 
     return None
 
@@ -73,7 +89,11 @@ def fetch_uniprot_fasta_impl(protein_id: str, timeout: int = 10) -> str:
             fallback_seq = _search_uniprot_fasta_fallback(clean_id)
             if fallback_seq:
                 return fallback_seq
-            return f"Error: Protein ID '{clean_id}' not found in UniProt."
+            return (
+                f"Error: Protein ID '{clean_id}' not found in UniProt. "
+                "Provide a verified UniProtKB accession (e.g., 'P04637', 'P31749') "
+                "rather than a guessed 'GENE_SPECIES' name or bare symbol."
+            )
 
         response.raise_for_status()
 
@@ -87,7 +107,11 @@ def fetch_uniprot_fasta_impl(protein_id: str, timeout: int = 10) -> str:
             fallback_seq = _search_uniprot_fasta_fallback(clean_id)
             if fallback_seq:
                 return fallback_seq
-            return f"Error: Protein ID '{clean_id}' not found in UniProt."
+            return (
+                f"Error: Protein ID '{clean_id}' not found in UniProt. "
+                "Provide a verified UniProtKB accession (e.g., 'P04637', 'P31749') "
+                "rather than a guessed 'GENE_SPECIES' name or bare symbol."
+            )
         return f"Error fetching protein data: {e!s}"
 
     except Exception as e:
