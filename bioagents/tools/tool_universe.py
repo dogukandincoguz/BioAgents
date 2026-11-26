@@ -68,6 +68,96 @@ _OVERRIDDEN_TOOLS: dict[str, tuple[str, str]] = {
 }
 
 
+def _is_hf_inference_auth_error(result: Any) -> bool:
+    """Detect HuggingFace Inference Providers HTTP 401/403 permission failures (issue #96)."""
+    if isinstance(result, dict):
+        err_text = str(result.get("error") or result.get("message") or "")
+        if not err_text and result.get("status") != "error":
+            return False
+    elif isinstance(result, str):
+        err_text = result
+    else:
+        return False
+    lowered = err_text.lower()
+    return any(
+        needle in lowered
+        for needle in (
+            "http 403",
+            "http 401",
+            "403 forbidden",
+            "401 unauthorized",
+            "inference providers",
+            "sufficient permissions",
+        )
+    )
+
+
+def _esm2_score_missense_local_fallback(arguments: dict[str, Any]) -> dict[str, Any]:
+    """Score a missense variant locally via bioagents.tools.esm_tools when HF Inference 403s."""
+    import math
+
+    from bioagents.tools.esm_tools import score_mutations_esm
+
+    raw_seq = str(arguments.get("sequence") or "")
+    seq = "".join(
+        line.strip() for line in raw_seq.splitlines() if line.strip() and not line.startswith(">")
+    ).upper()
+    raw_pos = arguments.get("position")
+    mutant = str(arguments.get("mutant") or "").strip().upper()
+    wild_type = arguments.get("wild_type")
+    model_id = str(arguments.get("model_id") or "").strip() or "esm1b"
+
+    try:
+        position = int(raw_pos)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return {"status": "error", "error": f"Invalid position: {raw_pos!r}"}
+    if not seq or position < 1 or position > len(seq):
+        return {
+            "status": "error",
+            "error": f"Position {position} is out of range for sequence of length {len(seq)}.",
+        }
+    wt = seq[position - 1]
+    if wild_type is not None and str(wild_type).strip():
+        expected_wt = str(wild_type).strip().upper()
+        if expected_wt != wt:
+            return {
+                "status": "error",
+                "error": f"Wild-type mismatch at position {position}: sequence has '{wt}', got '{expected_wt}'.",
+            }
+    if not mutant or len(mutant) != 1:
+        return {"status": "error", "error": f"Invalid mutant residue: {mutant!r}"}
+
+    raw_out = score_mutations_esm.invoke(
+        {"sequence": seq, "mutations": f"{wt}{position}{mutant}", "model": model_id}
+    )
+    parsed = json.loads(raw_out) if isinstance(raw_out, str) else raw_out
+    if not isinstance(parsed, dict) or parsed.get("status") != "success":
+        return {
+            "status": "error",
+            "error": (parsed.get("error") if isinstance(parsed, dict) else str(parsed))
+            or "Local ESM mutation scoring failed.",
+        }
+    mutations = parsed.get("mutations") or []
+    if not mutations:
+        return {"status": "error", "error": "Local ESM scorer returned no scored mutations."}
+    entry = mutations[0]
+    llr = float(entry["score"])
+    return {
+        "status": "success",
+        "variant": entry["mutation"],
+        "wild_type": entry["wild_type"],
+        "mutant": entry["mutant"],
+        "p_wild_type": round(math.exp(float(entry["wt_logprob"])), 6),
+        "p_mutant": round(math.exp(float(entry["mt_logprob"])), 6),
+        "log_likelihood_ratio": llr,
+        "direction": "disfavored" if llr < 0 else "favored",
+        "model": parsed.get("model"),
+        "backend": parsed.get("backend"),
+        "device": parsed.get("device"),
+        "fallback_from": "hf_inference_auth_error",
+    }
+
+
 def _timeout_report(tool_name: str, seconds: float, arguments: dict[str, Any]) -> str:
     """Report a timeout together with any files the tool had already written.
 
@@ -439,6 +529,12 @@ class ToolUniverseWrapper:
                     client.run({"name": backend, "arguments": arguments}),
                     _tool_time_budget(backend),
                 )
+                if backend == "ESM2_score_missense_variant" and _is_hf_inference_auth_error(result):
+                    logger.warning(
+                        "ESM2_score_missense_variant hit HuggingFace Inference auth error; "
+                        "falling back to local ESM scorer."
+                    )
+                    result = _esm2_score_missense_local_fallback(arguments)
                 return self._format_response({"tool": public, "result": result})
             except Exception as exc:
                 return self._format_response({"tool": public, "status": "error", "error": str(exc)})
@@ -904,6 +1000,12 @@ class ToolUniverseWrapper:
                 "arguments": parsed_args,
             }
             result = self._resolve_result(client.run(payload), _tool_time_budget(tool_name))
+            if tool_name == "ESM2_score_missense_variant" and _is_hf_inference_auth_error(result):
+                logger.warning(
+                    "ESM2_score_missense_variant hit HuggingFace Inference auth error; "
+                    "falling back to local ESM scorer."
+                )
+                result = _esm2_score_missense_local_fallback(parsed_args)
         except Exception as exc:
             logger.warning("ToolUniverse SDK execution failed for '%s': %s", tool_name, exc)
             return self._format_response(
