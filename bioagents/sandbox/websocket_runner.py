@@ -54,6 +54,37 @@ def _decode_final_answer(payload):
     return _PrimitiveUnpickler(io.BytesIO(data)).load()
 
 
+def _append_sandbox_api_hints(detail: str, code: str = "") -> str:
+    """Append concise deterministic hints for recurring hallucinated library APIs (#100)."""
+    hints: list[str] = []
+    if "GetMurckoScaffold" in detail:
+        hints.append(
+            "RDKit Murcko scaffold API: use "
+            "`from rdkit.Chem.Scaffolds import MurckoScaffold; "
+            "MurckoScaffold.GetScaffoldForMol(mol)`."
+        )
+    if "CalcSAScore" in detail or "No module named 'SCScore'" in detail or "SCScore" in detail:
+        hints.append(
+            "RDKit synthetic accessibility (SA) score lives in RDContrib: "
+            "`import os, sys; from rdkit import RDConfig; "
+            "sys.path.append(os.path.join(RDConfig.RDContribDir, 'SA_Score')); "
+            "import sascorer; sascorer.calculateScore(mol)`."
+        )
+    if "has no attribute 'rdMolDescriptors'" in detail:
+        hints.append("Import explicitly: `from rdkit.Chem import rdMolDescriptors`.")
+    if "SyntaxError" in detail and (
+        "unterminated string literal" in detail
+        or (isinstance(code, str) and len(code.splitlines()) > 100 and "..." in code)
+    ):
+        hints.append(
+            "Split large cells into smaller (<80-line) steps and never leave `...` "
+            "placeholder elisions inside Python code."
+        )
+    if not hints:
+        return detail
+    return f"{detail}\n\n[API HINT]\n" + "\n".join(f"- {h}" for h in hints)
+
+
 def execution_timeout_seconds() -> float:
     """Read a finite, positive per-execution budget (independent of agent steps).
 
@@ -173,8 +204,10 @@ def run_code_over_websocket(code, ws, logger, *, timeout=None) -> CodeOutput:
                         ):
                             raise RemoteExecutionError("Invalid Jupyter error traceback")
                         detail = "\n".join(traceback)
+                        base_err = detail or content.get("evalue") or "Kernel execution failed"
                         raise AgentError(
-                            detail or content.get("evalue") or "Kernel execution failed", logger
+                            _append_sandbox_api_hints(base_err, code),
+                            logger,
                         )
                 elif kind == "execute_reply" and status != "ok":
                     raise RemoteExecutionError(f"Unexpected execute_reply status: {status!r}")
