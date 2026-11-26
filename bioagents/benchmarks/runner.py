@@ -566,6 +566,11 @@ def _outcome_signals_incomplete(
             "capability_unavailable",
             "could not be executed",
             "zero of the required",
+            "did not complete",
+            "was not completed",
+            "was never executed",
+            "were never executed",
+            "nothing was computed",
         )
     ):
         return "Final report indicates missing capabilities or partial completion."

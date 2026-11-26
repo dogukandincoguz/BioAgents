@@ -992,6 +992,10 @@ _CAPABILITY_ALIASES: tuple[tuple[str, str], ...] = (
         r"\besm\b|saturation (mutagenesis|scan)|variant effect|deep mutational",
         "saturation_scan_esm",
     ),
+    (
+        r"\besm\b|missense|variant effect|fitness (ratio|change|score)",
+        "ESM2_score_missense_variant",
+    ),
     (r"\bplot\b|\bchart\b|\bheatmap\b|\bfigure\b|visuali[sz]", "create_scatter_plot"),
 )
 
@@ -1065,6 +1069,18 @@ def check_coder_routing_guard(messages, members, task_text: str = "") -> tuple[s
 
     specialist = suggest_specialist_for_task(task_text, members)
     if specialist and specialist not in CODE_AGENTS:
+        # Do not hijack back to a specialist that already ran >=2 times in this turn
+        # without completing the task (prevents repeated routing loops like docking x7).
+        from bioagents.agents.supervisor_completion import current_turn_start
+
+        prior_specialist_turns = sum(
+            1
+            for msg in messages[current_turn_start(messages) :]
+            if isinstance(msg, AIMessage)
+            and str(getattr(msg, "name", "") or "").lower() == specialist.lower()
+        )
+        if prior_specialist_turns >= 2:
+            return None, ""
         return specialist, (
             f"Agent '{specialist}' already holds tools matching this task, so it runs "
             "directly instead of the coder writing an implementation from scratch."

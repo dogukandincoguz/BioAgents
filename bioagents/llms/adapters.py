@@ -55,12 +55,32 @@ def _fix_code_fences(content: str | None) -> str | None:
     # Already has proper fences — nothing to do
     if "```python" in stripped:
         return content
+    # Normalize ```py\n fences to ```python\n so valid Python blocks aren't treated as prose.
+    if "```py\n" in stripped or "```py\r\n" in stripped:
+        return re.sub(r"```py(\r?\n)", r"```python\1", content)
     # Gemini sometimes outputs: python\n<code here>\n```
     # or just: python\n<code here> (no closing fence either)
     if stripped.startswith("python\n") or stripped.startswith("python\r\n"):
         code = stripped[len("python\n") :]
         return f"Thoughts: Executing the generated code.\n```python\n{code}\n```"
     return content
+
+
+_PLANNING_PROSE_RE = re.compile(
+    r"\b(?:i'll start by|i will start by|let me start by|i'll execute|i will execute|"
+    r"let's start by|first,\s*i(?:'ll| will)|step 1[:\s])\b",
+    re.IGNORECASE,
+)
+
+
+def _has_prior_execution(messages: list[ChatMessage]) -> bool:
+    """Return True if at least one code execution observation exists in smolagents history."""
+    return any(getattr(msg, "role", None) == MessageRole.TOOL_RESPONSE for msg in messages)
+
+
+def _looks_like_planning_prose(text: str) -> bool:
+    """Detect forward-looking planning text that should not be wrapped in final_answer()."""
+    return bool(_PLANNING_PROSE_RE.search(text or ""))
 
 
 class LangChainModelAdapter(Model):
@@ -72,6 +92,7 @@ class LangChainModelAdapter(Model):
         self._last_code_hash: str | None = None
         self._duplicate_code_count = 0
         self._empty_response_count = 0
+        self._prose_nudge_count = 0
 
     def generate(
         self,
@@ -176,14 +197,56 @@ class LangChainModelAdapter(Model):
         elif content is not None and "```python" not in content:
             self._empty_response_count = 0
             answer = content.strip()
-            content = (
-                "Thoughts: Task completed, providing final answer.\n"
-                "```python\n"
-                f"final_answer({answer!r})\n"
-                "```"
-            )
+            # Never convert pre-execution prose or forward-looking planning text into a
+            # fake final_answer() before any Python code has actually executed.
+            if messages and (
+                not _has_prior_execution(messages) or _looks_like_planning_prose(answer)
+            ):
+                self._prose_nudge_count += 1
+                if self._prose_nudge_count <= _MAX_EMPTY_RETRIES:
+                    logger.warning(
+                        "CodeAgent emitted prose without a ```python``` block before execution "
+                        "(%d/%d) — nudging to emit executable Python code.",
+                        self._prose_nudge_count,
+                        _MAX_EMPTY_RETRIES,
+                    )
+                    content = (
+                        "Thoughts: No Python code block was emitted yet. Writing executable "
+                        "Python code now instead of prose.\n"
+                        "```python\n"
+                        'print("REMINDER: You responded with plain text instead of a ```python``` '
+                        "code block. No computation has run yet. Emit a fenced ```python ... ``` "
+                        "block that executes the task now, and call final_answer() only AFTER "
+                        'real code execution succeeds.")\n'
+                        "```"
+                    )
+                else:
+                    logger.error(
+                        "CodeAgent emitted prose without code %d times in a row — stopping "
+                        "with an explicit failure marker instead of false completion.",
+                        self._prose_nudge_count,
+                    )
+                    self._prose_nudge_count = 0
+                    content = (
+                        "Thoughts: Repeated prose without executable Python code. Stopping "
+                        "with an explicit failure marker.\n"
+                        "```python\n"
+                        'final_answer("[CODER_STATUS: empty_response] The model repeatedly '
+                        "responded with prose instead of executable Python code; no computation "
+                        'was performed.")\n'
+                        "```"
+                    )
+            else:
+                self._prose_nudge_count = 0
+                content = (
+                    "Thoughts: Task completed, providing final answer.\n"
+                    "```python\n"
+                    f"final_answer({answer!r})\n"
+                    "```"
+                )
         else:
             self._empty_response_count = 0
+            self._prose_nudge_count = 0
 
         return ChatMessage(role=MessageRole.ASSISTANT, content=content, raw=response)
 
