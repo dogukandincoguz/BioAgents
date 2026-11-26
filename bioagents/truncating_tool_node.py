@@ -37,10 +37,14 @@ def _text_len(content: Any) -> int:
 def _truncate_content(content: Any, max_chars: int) -> Any:
     if max_chars <= 0:
         return content
-    if _text_len(content) <= max_chars:
+    total_len = _text_len(content)
+    if total_len <= max_chars:
         return content
     if isinstance(content, str):
-        return content[:max_chars] + "\n... [truncated by BioAgents: output size cap]"
+        return (
+            content[:max_chars]
+            + f"\n... [truncated by BioAgents: output size cap — showing {max_chars} of {total_len} chars]"
+        )
     if isinstance(content, list):
         out = []
         used = 0
@@ -51,7 +55,11 @@ def _truncate_content(content: Any, max_chars: int) -> Any:
                 text = str(block.get("text", ""))
                 take = min(len(text), max_chars - used)
                 nb = dict(block)
-                nb["text"] = text[:take] + ("\n... [truncated]" if take < len(text) else "")
+                nb["text"] = text[:take] + (
+                    f"\n... [truncated — showing {take} of {len(text)} chars]"
+                    if take < len(text)
+                    else ""
+                )
                 out.append(nb)
                 used += take
             else:
@@ -60,7 +68,10 @@ def _truncate_content(content: Any, max_chars: int) -> Any:
                 out.append(s[:take])  # type: ignore[arg-type]
                 used += take
         return out
-    return str(content)[:max_chars] + "\n... [truncated by BioAgents: output size cap]"
+    return (
+        str(content)[:max_chars]
+        + f"\n... [truncated by BioAgents: output size cap — showing {max_chars} of {total_len} chars]"
+    )
 
 
 def truncate_tool_messages_payload(payload: Any, max_chars: int = MAX_TOOL_OUTPUT_CHARS) -> Any:
@@ -190,6 +201,69 @@ def _selection_denial(input: Any, selection, tool_names: set[str]) -> dict | Non
     return None
 
 
+def _ensure_all_tool_calls_answered(input: Any, payload: Any) -> Any:
+    """Guarantee every requested tool_call_id receives a ToolMessage (issue #88)."""
+    calls = _requested_calls(input)
+    if not calls:
+        return payload
+
+    if isinstance(payload, dict) and isinstance(payload.get("messages"), list):
+        msgs = list(payload["messages"])
+        container_type = "dict"
+    elif isinstance(payload, list):
+        msgs = list(payload)
+        container_type = "list"
+    elif isinstance(payload, ToolMessage):
+        msgs = [payload]
+        container_type = "single"
+    else:
+        return payload
+
+    answered_ids = {
+        str(getattr(m, "tool_call_id", ""))
+        for m in msgs
+        if isinstance(m, ToolMessage) and getattr(m, "tool_call_id", None)
+    }
+    missing: list[ToolMessage] = []
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+        cid = str(call.get("id") or "")
+        if cid and cid in answered_ids:
+            continue
+        name = str(call.get("name") or "unknown")
+        logger.warning(
+            "ToolNode returned no ToolMessage for tool '%s' (id=%s); synthesizing error envelope.",
+            name,
+            cid or "<none>",
+        )
+        missing.append(
+            ToolMessage(
+                content=json.dumps(
+                    {
+                        "status": "error",
+                        "error_code": "missing_tool_result",
+                        "tool_name": name,
+                        "message": (
+                            f"Tool '{name}' did not produce a ToolMessage result. "
+                            "Treat this call as failed rather than unanswered."
+                        ),
+                        "retryable": True,
+                    }
+                ),
+                name=name,
+                tool_call_id=cid or str(uuid.uuid4()),
+                status="error",
+            )
+        )
+    if not missing:
+        return payload
+    combined = msgs + missing
+    if container_type == "dict":
+        return {**payload, "messages": combined}
+    return combined
+
+
 class TruncatingToolRunnable(Runnable):
     """ToolNode wrapper that caps tool outputs before they are merged into state."""
 
@@ -211,6 +285,7 @@ class TruncatingToolRunnable(Runnable):
             if denial is not None:
                 return denial
             out = invoke_with_retry(self._inner.invoke, input, config, **kwargs)
+            out = _ensure_all_tool_calls_answered(input, out)
             return truncate_tool_messages_payload(out, self._max_chars)
 
     async def ainvoke(self, input: Any, config: RunnableConfig | None = None, **kwargs: Any) -> Any:
@@ -221,6 +296,7 @@ class TruncatingToolRunnable(Runnable):
             if denial is not None:
                 return denial
             out = await ainvoke_with_retry(self._inner.ainvoke, input, config, **kwargs)
+            out = _ensure_all_tool_calls_answered(input, out)
             return truncate_tool_messages_payload(out, self._max_chars)
 
 
@@ -265,7 +341,8 @@ class ApprovalToolRunnable(Runnable):
         denial = _selection_denial(input, self._selection, self._bound_tool_names)
         if denial is not None:
             return denial
-        for tc in _requested_calls(input):
+        calls = _requested_calls(input)
+        for index, tc in enumerate(calls):
             tool_name = tc.get("name", "unknown")
             tool_args = tc.get("args", {})
             policy_result = self._policy.evaluate(tool_name, tool_args)
@@ -285,7 +362,7 @@ class ApprovalToolRunnable(Runnable):
                     name=tool_name,
                     status="error",
                 )
-                return {"messages": [denial_msg]}
+                return _defer_tool_batch(calls, index, denial_msg)
 
             if policy_result.requires_approval:
                 # Block with the approval info so the frontend can show the approval UI.
@@ -308,10 +385,11 @@ class ApprovalToolRunnable(Runnable):
                     name=tool_name,
                     status="error",
                 )
-                return {"messages": [denial_msg]}
+                return _defer_tool_batch(calls, index, denial_msg)
 
         # Execute the tools, retrying transient failures so a blip is not the agent's answer.
         out = invoke_with_retry(self._inner.invoke, input, config, **kwargs)
+        out = _ensure_all_tool_calls_answered(input, out)
         return truncate_tool_messages_payload(out, self._max_chars)
 
     async def ainvoke(self, input: Any, config: RunnableConfig | None = None, **kwargs: Any) -> Any:
