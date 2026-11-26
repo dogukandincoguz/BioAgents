@@ -135,6 +135,7 @@ class AgentStep:
     elapsed_ms: float
     messages: list[dict[str, Any]] = field(default_factory=list)
     routing_decision: str | None = None
+    routing_reasoning: str | None = None
     #: Per-step code/observations/errors of a sub-agent that runs its own loop; one
     #: graph step can hide dozens of these.
     internal_steps: list[dict[str, Any]] = field(default_factory=list)
@@ -148,6 +149,8 @@ class AgentStep:
             "messages": self.messages,
             "routing_decision": self.routing_decision,
         }
+        if self.routing_reasoning:
+            data["routing_reasoning"] = self.routing_reasoning
         if self.internal_steps or self.internal_summary:
             data["internal_step_count"] = len(
                 [s for s in self.internal_steps if s.get("type", "action") == "action"]
@@ -248,6 +251,10 @@ class RunResult:
         counts: dict[str, int] = {}
         for step in self.agent_steps:
             n = len([s for s in step.internal_steps if s.get("type", "action") == "action"])
+            if not n and isinstance(step.internal_summary, dict):
+                rounds = step.internal_summary.get("parallel_rounds")
+                if isinstance(rounds, int) and rounds > 0:
+                    n = rounds
             if n:
                 counts[step.agent] = counts.get(step.agent, 0) + n
         return counts

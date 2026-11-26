@@ -372,12 +372,19 @@ def run_benchmark_task(
     )
 
 
-def _extract_tool_calls_from_messages(messages: list) -> list[ToolCallRecord]:
+def _extract_tool_calls_from_messages(
+    messages: list,
+    agent_steps: list[AgentStep] | None = None,
+) -> list[ToolCallRecord]:
     """
-    Walk a list of LangChain messages and extract tool calls with results.
+    Walk a list of LangChain messages (and optional sandbox sub-agent internal steps)
+    and extract tool calls with results.
 
     For every AIMessage that contains tool_calls, we find the corresponding
-    ToolMessage (matched by tool_call_id) and build a ToolCallRecord.
+    ToolMessage (matched by tool_call_id) and build a ToolCallRecord. When
+    ``agent_steps`` are provided, code-agent internal execution steps are also
+    recorded so ``run.json`` does not report empty ``tool_calls`` for sandbox runs
+    (issue #94).
     """
     records: list[ToolCallRecord] = []
 
@@ -408,6 +415,25 @@ def _extract_tool_calls_from_messages(messages: list) -> list[ToolCallRecord]:
                     tool_call_id=call_id,
                 )
             )
+
+    if agent_steps:
+        for step in agent_steps:
+            for idx, internal in enumerate(step.internal_steps):
+                if not isinstance(internal, dict):
+                    continue
+                if internal.get("type", "action") != "action":
+                    continue
+                code_snippet = str(internal.get("code") or "")
+                obs = str(internal.get("observations") or internal.get("error") or "")
+                step_num = internal.get("step", idx + 1)
+                records.append(
+                    ToolCallRecord(
+                        tool_name=f"{step.agent}:execute_python",
+                        args={"step": step_num, "code_preview": code_snippet[:300]},
+                        result_preview=obs[:500],
+                        tool_call_id=f"{step.agent}_step_{step.step}_{step_num}",
+                    )
+                )
 
     return records
 
@@ -481,6 +507,70 @@ def _extract_subagent_steps(msg: Any) -> tuple[list[dict], dict | None]:
     if not isinstance(steps, list):
         steps = []
     return [s for s in steps if isinstance(s, dict)], summary if isinstance(summary, dict) else None
+
+
+def _extract_message_text(msg: Any) -> str:
+    content = getattr(msg, "content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            item["text"] if isinstance(item, dict) and "text" in item else str(item)
+            for item in content
+        )
+    return str(content) if content else ""
+
+
+def _select_raw_output(all_messages: list) -> str | None:
+    """Prefer the last substantive AIMessage over trailing ToolMessages or engagement markers."""
+    if not all_messages:
+        return None
+    for msg in reversed(all_messages):
+        if isinstance(msg, (HumanMessage, ToolMessage)):
+            continue
+        text = _extract_message_text(msg).strip()
+        if not text or text.startswith("[ENGAGEMENT_PENDING]"):
+            continue
+        return text
+    return _extract_message_text(all_messages[-1])
+
+
+def _outcome_signals_incomplete(
+    all_messages: list,
+    raw_output: str | None,
+) -> str | None:
+    """Detect terminal failure/unavailability signals that contradict a clean FINISH (issue #87)."""
+    from bioagents.agents.supervisor_completion import has_completion_marker
+
+    if has_completion_marker(all_messages):
+        return None
+
+    output_lower = (raw_output or "").lower()
+    if any(
+        marker in output_lower
+        for marker in (
+            "[coder_status: max_steps]",
+            "[coder_status: sandbox_unrecoverable]",
+            "[coder_status: parse_loop]",
+            "[coder_status: import_denied]",
+            "[coder_status: import_failed]",
+            "[coder_status: repeated_code]",
+        )
+    ):
+        return "Code agent terminated with a failure status marker."
+
+    if any(
+        phrase in output_lower
+        for phrase in (
+            "final status: partial",
+            "capability_unavailable",
+            "could not be executed",
+            "zero of the required",
+        )
+    ):
+        return "Final report indicates missing capabilities or partial completion."
+
+    return None
 
 
 def _derive_failure_mode(
@@ -639,6 +729,7 @@ def run_use_case(
                 step_messages.append(msg_dict)
 
             routing_decision = node_state.get("next") if node_name == "supervisor" else None
+            routing_reasoning = node_state.get("reasoning") if node_name == "supervisor" else None
             agent_steps.append(
                 AgentStep(
                     step=total_steps,
@@ -646,6 +737,7 @@ def run_use_case(
                     elapsed_ms=(time.time() - start_time) * 1000,
                     messages=step_messages,
                     routing_decision=str(routing_decision) if routing_decision else None,
+                    routing_reasoning=str(routing_reasoning) if routing_reasoning else None,
                     internal_steps=internal_steps,
                     internal_summary=internal_summary,
                 )
@@ -670,8 +762,27 @@ def run_use_case(
 
         execution_time = time.time() - start_time
 
-        if not interrupted and not timed_out and not error_message and total_steps < max_steps:
+        raw_output = _select_raw_output(all_messages)
+
+        from bioagents.agents.supervisor_completion import has_completion_marker
+
+        if (
+            interrupted
+            and not timed_out
+            and not invalid_update
+            and has_completion_marker(all_messages)
+        ):
+            # Verified completed work already finished before a spurious post-completion interrupt (#87).
             workflow_completed = True
+            interrupted = False
+            error_message = None
+        elif not interrupted and not timed_out and not error_message and total_steps < max_steps:
+            incomplete_reason = _outcome_signals_incomplete(all_messages, raw_output)
+            if incomplete_reason:
+                workflow_completed = False
+                error_message = incomplete_reason
+            else:
+                workflow_completed = True
 
         seen_content: set[str] = set()
         for msg in all_messages[-15:]:
@@ -692,18 +803,6 @@ def run_use_case(
                         seen_content.add(sig)
                         final_messages.append(text)
 
-        if all_messages:
-            last_msg = all_messages[-1]
-            content = getattr(last_msg, "content", "")
-            if isinstance(content, str):
-                raw_output = content
-            elif isinstance(content, list):
-                parts = [
-                    item["text"] if isinstance(item, dict) and "text" in item else str(item)
-                    for item in content
-                ]
-                raw_output = "\n".join(parts)
-
     except Exception as exc:
         execution_time = time.time() - start_time
         error_message = str(exc)
@@ -711,7 +810,7 @@ def run_use_case(
     finally:
         set_workflow_deadline(None)
 
-    tool_calls = _extract_tool_calls_from_messages(all_messages)
+    tool_calls = _extract_tool_calls_from_messages(all_messages, agent_steps=agent_steps)
     token_usage = _extract_token_usage_from_messages(all_messages)
     failure_mode = _derive_failure_mode(
         workflow_completed,

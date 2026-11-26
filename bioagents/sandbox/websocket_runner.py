@@ -180,8 +180,10 @@ def run_code_over_websocket(code, ws, logger, *, timeout=None) -> CodeOutput:
                     raise RemoteExecutionError(f"Unexpected execute_reply status: {status!r}")
         return CodeOutput(output=result, logs="".join(outputs), is_final_answer=is_final_answer)
     except Exception as exc:
-        logger.log_error(f"Code execution failed: {exc}")
-        if outputs:
+        # AgentError already logs itself in its constructor; avoid duplicate error echoes (issue #94).
+        if not isinstance(exc, AgentError):
+            logger.log_error(f"Code execution failed: {exc}")
+        if outputs and not isinstance(exc, AgentError):
             logger.log_error("Captured execution output:\n" + "".join(outputs)[-4000:])
         raise
     finally:
