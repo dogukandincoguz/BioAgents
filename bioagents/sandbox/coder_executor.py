@@ -369,6 +369,19 @@ def _sandbox_user() -> str | None:
     return f"{os.getuid()}:{os.getgid()}"
 
 
+def _sandbox_shm_size() -> str | None:
+    """Shared-memory size for the sandbox container (/dev/shm).
+
+    Docker defaults /dev/shm to 64 MiB, which crashes PyTorch/Boltz-2 multiprocessing
+    DataLoaders with ENOSPC (issue #93). Default to 2g; set BIOAGENTS_SANDBOX_SHM_SIZE=0
+    or 'none' to leave Docker's default untouched.
+    """
+    raw = os.getenv("BIOAGENTS_SANDBOX_SHM_SIZE", "2g").strip()
+    if not raw or raw.lower() in ("0", "none", "default"):
+        return None
+    return raw
+
+
 def _image_exists(image_name: str) -> bool:
     return _existing_image_id(image_name) is not None
 
@@ -563,6 +576,9 @@ def create_executor(agent_type: str, additional_imports: list) -> Any:
             user = _sandbox_user()
             if user:
                 container_run_kwargs["user"] = user
+            shm_size = _sandbox_shm_size()
+            if shm_size:
+                container_run_kwargs["shm_size"] = shm_size
             if _SANDBOX_GPU:
                 from docker.types import DeviceRequest
 
