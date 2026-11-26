@@ -2,6 +2,7 @@
 
 import logging
 import re
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -17,12 +18,14 @@ from bioagents.sandbox.coder_helpers import (
     DEFAULT_ML_IMPORTS,
     append_code_agent_status_footer,
     append_completion_marker,
+    build_partial_result,
     build_task_with_output_dir,
     collect_code_agent_run_telemetry,
     extract_available_data,
     extract_current_instruction,
     extract_original_query,
     format_coder_result,
+    infer_output_dir,
 )
 from bioagents.sandbox.time_budget import set_recovery_roots
 from bioagents.tools.selected_runtime import bind_agent_node, code_agent_tools
@@ -120,7 +123,8 @@ def create_ml_node(agent: CodeAgent) -> Callable:
         original_query = extract_original_query(messages)
         available_data = extract_available_data(messages)
         output_dir = state.get("output_dir")
-        set_recovery_roots([output_dir])
+        artifact_dir = infer_output_dir(output_dir, original_query)
+        set_recovery_roots([artifact_dir, output_dir])
 
         task = build_task_with_output_dir(
             original_query,
@@ -128,14 +132,24 @@ def create_ml_node(agent: CodeAgent) -> Callable:
             output_dir,
             current_instruction=extract_current_instruction(messages),
         )
+        started_at = time.time()
 
         try:
             logger.info("Starting ML agent execution")
             result = agent.run(task)
-            content = format_coder_result(result)
-            content = append_code_agent_status_footer(
-                content, collect_code_agent_run_telemetry(agent)
-            )
+            delivered = _delivered_final_answer(agent)
+            telemetry = collect_code_agent_run_telemetry(agent)
+            content = format_coder_result(result, delivered_final_answer=delivered)
+            if not delivered:
+                partial = build_partial_result(
+                    agent,
+                    "the ML agent stopped without calling final_answer",
+                    artifact_dir,
+                    started_at,
+                )
+                if partial:
+                    content = f"{partial}\n\n{content}"
+            content = append_code_agent_status_footer(content, telemetry)
 
             execution_steps: list[dict[str, Any]] = []
 
@@ -175,7 +189,11 @@ def create_ml_node(agent: CodeAgent) -> Callable:
 
             logger.info("Extracted %d execution steps", len(execution_steps))
 
-            if _delivered_final_answer(agent) and not content.startswith("Error in "):
+            if (
+                delivered
+                and not content.startswith("Error in ")
+                and not telemetry.get("max_steps_reached")
+            ):
                 content = append_completion_marker(content)
 
             structured = {

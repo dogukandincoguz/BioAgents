@@ -216,17 +216,34 @@ def build_task_with_output_dir(
     return task
 
 
-def format_coder_result(result: Any) -> str:
+def format_coder_result(result: Any, *, delivered_final_answer: bool = True) -> str:
     """
     Format the result from the coder agent into a string for the message.
 
+    When ``delivered_final_answer`` is False (e.g., the agent hit ``max_steps`` without
+    executing ``final_answer()``), never wrap an unexecuted synthesis in
+    ``"Task completed successfully."`` — flag it as unverified so downstream agents rely
+    on executed observations and on-disk artifacts instead (issue #99).
+
     Args:
         result: The result returned by CodeAgent.run()
+        delivered_final_answer: Whether a step actually executed ``final_answer()``
 
     Returns:
         A string representation of the result
     """
     final_answer = getattr(result, "final_answer", None)
+    if not delivered_final_answer:
+        raw = final_answer or getattr(result, "output", None) or result
+        body = str(raw).strip() if raw is not None else ""
+        header = (
+            "[UNVERIFIED — CODE AGENT DID NOT CALL final_answer]\n"
+            "The code agent stopped without executing final_answer(). Do not treat any "
+            "unexecuted summary below as verified results; rely on executed cell observations "
+            "and on-disk artifacts instead."
+        )
+        return f"{header}\n\n{body}" if body else header
+
     if not final_answer:
         output = getattr(result, "output", None)
         return str(output) if output else str(result)
@@ -442,7 +459,14 @@ def build_partial_result(
         parts.append("Last successful execution output:\n" + _clip(combined, max_chars))
     artifacts = list_recent_artifacts(output_dir, since) if since is not None else []
     if artifacts:
-        parts.append("Files written during this run:\n" + "\n".join(f"- {a}" for a in artifacts))
+        artifact_lines: list[str] = []
+        for path_str in artifacts:
+            try:
+                size = Path(path_str).stat().st_size
+                artifact_lines.append(f"- {path_str} ({size:,} bytes)")
+            except OSError:
+                artifact_lines.append(f"- {path_str}")
+        parts.append("Files written during this run:\n" + "\n".join(artifact_lines))
     if len(parts) == 1:
         return ""
     parts.append(

@@ -50,7 +50,10 @@ AGENT_CONDUCT_RULES = """[AGENT CONDUCT RULES — these override any conflicting
    appear to complete, and never substitute random values for a real computation.
 
 5. SPEAK ONLY FOR YOURSELF. Describe what YOU did. Do not state or imply that another
-   agent performed work; you cannot see their execution, only their messages.
+   agent performed work; you cannot see their execution, only their messages. Equally,
+   never assert that "no results exist" or "no files were produced" globally simply
+   because your own turn had no tool calls — check [VERIFIED SANDBOX EXECUTION] tags
+   and [WORKSPACE ARTIFACTS] first.
 
 6. REPEATED FAILURE. If the same approach fails twice, stop and report it. Do not keep
    retrying variations — hand back so the supervisor can re-route."""
@@ -304,6 +307,43 @@ def _truncate_content(content, max_length: int) -> str:
     return text[:max_length] + "\n... [truncated]"
 
 
+def _sandbox_evidence_tag(msg: BaseMessage) -> str:
+    """Summarize verified sandbox execution metadata attached to a code-agent message (issue #89)."""
+    kwargs = getattr(msg, "additional_kwargs", None)
+    if not isinstance(kwargs, dict):
+        return ""
+    summary = kwargs.get("subagent_summary")
+    if not isinstance(summary, dict) or "step_count" not in summary:
+        return ""
+    steps = summary.get("step_count", 0)
+    errors = summary.get("error_count", 0)
+    delivered = bool(summary.get("delivered_final_answer", False))
+    return (
+        f"[VERIFIED SANDBOX EXECUTION: steps={steps}, errors={errors}, "
+        f"delivered_final_answer={delivered}]"
+    )
+
+
+def _workspace_artifacts_system_message() -> SystemMessage | None:
+    """Return a compact workspace artifact inventory so handoff agents see on-disk files (issue #89)."""
+    try:
+        from bioagents.agents.supervisor_helpers import describe_workspace_artifacts
+
+        artifacts = describe_workspace_artifacts()
+        if artifacts:
+            return SystemMessage(
+                content=(
+                    "[WORKSPACE ARTIFACTS — VERIFIED ON DISK]\n"
+                    f"{artifacts}\n"
+                    "These files exist on disk in the shared workspace. Do not claim no files "
+                    "or results were produced when artifacts are listed above."
+                )
+            )
+    except Exception:  # pragma: no cover - never block agent invocation on workspace scan
+        logger.debug("Could not attach workspace artifacts to handoff context.")
+    return None
+
+
 def prepare_messages_for_agent(
     messages: list,
     agent_name: str = "agent",  # noqa: ARG001
@@ -337,6 +377,7 @@ def prepare_messages_for_agent(
         return messages
 
     conduct = SystemMessage(content=_conduct_message_content())
+    artifacts_msg = _workspace_artifacts_system_message()
 
     first_human = None
     supervisor_tasks = []
@@ -361,9 +402,23 @@ def prepare_messages_for_agent(
                     if not has_tool_calls and name not in ("Supervisor",):
                         cleaned_content = _strip_signature_blobs(content)
                         truncated = _truncate_content(cleaned_content, max_ai_content_len)
+                        evidence = _sandbox_evidence_tag(msg)
+                        if evidence and evidence not in truncated:
+                            truncated = f"{evidence}\n{truncated}"
                         if name and not truncated.startswith(f"[{name}"):
                             truncated = f"[{name} Agent]:\n{truncated}"
-                        kept.append(AIMessage(content=truncated, name=name))
+                        extra_kwargs = (
+                            dict(msg.additional_kwargs)
+                            if isinstance(getattr(msg, "additional_kwargs", None), dict)
+                            else {}
+                        )
+                        kept.append(
+                            AIMessage(
+                                content=truncated,
+                                name=name,
+                                additional_kwargs=extra_kwargs,
+                            )
+                        )
             elif isinstance(msg, SystemMessage):
                 content = get_message_content(msg)
                 if "[SYSTEM]" in content or "[EXECUTION_SUCCESS]" in content:
@@ -371,7 +426,10 @@ def prepare_messages_for_agent(
         for task_msg in supervisor_tasks:
             if task_msg not in kept:
                 kept.append(task_msg)
-        out = [conduct, *kept[-max_messages:]]
+        out: list[BaseMessage] = [conduct]
+        if artifacts_msg is not None:
+            out.append(artifacts_msg)
+        out.extend(kept[-max_messages:])
         if system_prompt is not None:
             out.insert(0, SystemMessage(content=system_prompt))
         return out
@@ -426,6 +484,10 @@ def prepare_messages_for_agent(
             else:
                 final_content = text
 
+            evidence = _sandbox_evidence_tag(msg)
+            if evidence and isinstance(final_content, str) and evidence not in final_content:
+                final_content = f"{evidence}\n{final_content}"
+
             if (
                 msg_name
                 and isinstance(final_content, str)
@@ -434,12 +496,24 @@ def prepare_messages_for_agent(
             ):
                 final_content = f"[{msg_name} Agent]:\n{final_content}"
 
-            new_msg = AIMessage(content=final_content, name=msg_name or "")
+            extra_kwargs = (
+                dict(msg.additional_kwargs)
+                if isinstance(getattr(msg, "additional_kwargs", None), dict)
+                else {}
+            )
+            new_msg = AIMessage(
+                content=final_content,
+                name=msg_name or "",
+                additional_kwargs=extra_kwargs,
+            )
             if has_tool_calls:
                 new_msg.tool_calls = msg.tool_calls
             result.append(new_msg)
         else:
             result.append(msg)
+
+    if artifacts_msg is not None:
+        result.append(artifacts_msg)
 
     # Conduct rules go last: the most recent instruction is the most reliably followed.
     result.append(conduct)

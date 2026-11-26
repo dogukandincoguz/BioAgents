@@ -32,6 +32,20 @@
     </instruction>
 
     <instruction priority="high">
+      Treat outputs tagged with [VERIFIED SANDBOX EXECUTION] or [CODER_STATUS: completed],
+      and files listed under [WORKSPACE ARTIFACTS], as verified computational evidence.
+      Never falsely retract completed sandbox runs or claim no files exist when verified
+      artifacts are present.
+    </instruction>
+
+    <instruction priority="high">
+      Conversely, never fabricate metrics, file sizes, or completion claims. If a step hit
+      [UNVERIFIED — CODE AGENT DID NOT CALL final_answer], [CODER_STATUS: max_steps_reached],
+      or failed quantitative criteria (such as single-atom/ion junk counted as molecules),
+      report the exact limitations honestly instead of claiming "completed" or "Limitations: none".
+    </instruction>
+
+    <instruction priority="high">
       Organize information into a clear, logical structure
     </instruction>
 
