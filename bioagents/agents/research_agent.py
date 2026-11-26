@@ -474,14 +474,31 @@ def create_research_agent(tools: list | None = None):
                     AIMessage(content="", tool_calls=my_tool_calls),
                     *tool_results_per_sub_agent[i],
                 ]
-                res = create_retry_response(
-                    agent_name=f"Research Sub-agent {i + 1} (Continue)",
-                    messages_with_system=sub_agent_messages,
-                    tool_names=tool_names,
-                    llm_with_tools=llm_with_tools,
-                    task_extractor=lambda _: sub_task,
-                )
-                return res["messages"][0], sub_task
+                try:
+                    res = create_retry_response(
+                        agent_name=f"Research Sub-agent {i + 1} (Continue)",
+                        messages_with_system=sub_agent_messages,
+                        tool_names=tool_names,
+                        llm_with_tools=llm_with_tools,
+                        task_extractor=lambda _: sub_task,
+                    )
+                    sub_msg = res["messages"][0]
+                except TimeoutError as exc:
+                    sub_msg = AIMessage(content=f"[TIMEOUT] {exc}")
+
+                if get_content_text(sub_msg.content).startswith("[TIMEOUT]"):
+                    preserved = "\n".join(
+                        f"- {getattr(tm, 'name', 'tool')}: {get_content_text(tm.content)[:1200]}"
+                        for tm in tool_results_per_sub_agent[i]
+                    )
+                    fallback_text = (
+                        f"[PARTIAL — SUB-AGENT TIMEOUT] Sub-task '{sub_task}' timed out during synthesis; "
+                        f"preserving {len(tool_results_per_sub_agent[i])} collected tool result(s):\n{preserved}"
+                        if preserved
+                        else get_content_text(sub_msg.content)
+                    )
+                    sub_msg = AIMessage(content=fallback_text)
+                return sub_msg, sub_task
 
             with ThreadPoolExecutor(max_workers=len(sub_tasks_raw)) as executor:
                 results = list(
@@ -661,12 +678,49 @@ def create_research_agent(tools: list | None = None):
             HumanMessage(content=merge_instruction),
         ]
 
-        return create_retry_response(
-            agent_name="Research Merger",
-            messages_with_system=messages_for_merger,
-            tool_names=[],
-            llm_with_tools=merger_llm,
-            task_extractor=lambda _: "merge research results",
-        )
+        try:
+            merged = create_retry_response(
+                agent_name="Research Merger",
+                messages_with_system=messages_for_merger,
+                tool_names=[],
+                llm_with_tools=merger_llm,
+                task_extractor=lambda _: "merge research results",
+            )
+            merged_msg = merged["messages"][0]
+        except TimeoutError as exc:
+            merged_msg = AIMessage(content=f"[TIMEOUT] {exc}")
+
+        if get_content_text(merged_msg.content).startswith("[TIMEOUT]"):
+            tool_digest_parts = [
+                f"- {getattr(m, 'name', 'tool')}: {get_content_text(m.content)[:800]}"
+                for m in messages[-30:]
+                if isinstance(m, ToolMessage)
+            ]
+            digest_section = (
+                "\n\n### Collected Tool Results\n" + "\n".join(tool_digest_parts)
+                if tool_digest_parts
+                else ""
+            )
+            preserved_body = (
+                f"[PARTIAL RESULT — MERGE TIMEOUT] Research merger LLM timed out; "
+                f"returning collected sub-agent findings and {len(tool_digest_parts)} tool result(s) "
+                f"without discarding work.\n\n{findings_summary or ''}{digest_section}"
+            ).strip()
+            merged_msg = AIMessage(
+                content=preserved_body,
+                additional_kwargs={
+                    "subagent_summary": {
+                        "parallel_rounds": _parallel_round,
+                        "merged_on_timeout": True,
+                    }
+                },
+            )
+            return {"messages": [merged_msg]}
+
+        if _parallel_round > 0 and isinstance(merged_msg, AIMessage):
+            merged_msg.additional_kwargs.setdefault(
+                "subagent_summary", {"parallel_rounds": _parallel_round}
+            )
+        return {"messages": [merged_msg]}
 
     return bind_agent_node(research_node)

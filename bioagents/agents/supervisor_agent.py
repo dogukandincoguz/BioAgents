@@ -570,12 +570,25 @@ def create_supervisor_agent(members: list[str]):
 
         token = _active_options_var.set(active_options)
         try:
-            result = supervisor_chain.invoke({"messages": routing_messages})
-            if result is None:
-                logger.warning(
-                    "Supervisor: structured routing returned None (likely parse failure); retrying once."
-                )
-                result = supervisor_chain.invoke({"messages": messages})
+            try:
+                result = supervisor_chain.invoke({"messages": routing_messages})
+                if result is None:
+                    logger.warning(
+                        "Supervisor: structured routing returned None (likely parse failure); retrying once."
+                    )
+                    result = supervisor_chain.invoke({"messages": messages})
+            except TimeoutError as exc:
+                logger.warning("Supervisor: routing LLM call timed out: %s", exc)
+                return {
+                    "next": "FINISH",
+                    "reasoning": f"Supervisor routing timed out ({exc}); finishing with available results.",
+                    "messages": [
+                        SystemMessage(
+                            content=f"[TIMEOUT] Supervisor routing call exceeded time limit ({exc}). "
+                            "Finishing workflow with all results collected so far."
+                        )
+                    ],
+                }
         finally:
             _active_options_var.reset(token)
 
@@ -731,9 +744,13 @@ def create_supervisor_agent(members: list[str]):
                     result.task_for_agent[:100],
                 )
             else:
-                handoff_msg = HumanMessage(
-                    content=f"[SUPERVISOR TASK] {result.task_for_agent}", name="Supervisor"
-                )
+                task_body = f"[SUPERVISOR TASK] {result.task_for_agent}"
+                if result.next_agent in CODE_AGENTS and artifacts:
+                    task_body += (
+                        "\n\nExisting workspace artifacts (inspect and call load_checkpoint "
+                        f"before recomputing):\n{artifacts}"
+                    )
+                handoff_msg = HumanMessage(content=task_body, name="Supervisor")
                 handoff_messages.append(handoff_msg)
                 logger.info(f"Supervisor handoff to {result.next_agent}: {result.task_for_agent}")
 

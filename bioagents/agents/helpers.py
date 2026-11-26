@@ -198,7 +198,20 @@ def create_retry_response(
             attempt + 1,
             MAX_RETRIES + 1,
         )
-        response = llm_with_tools.invoke(messages_with_system)
+        try:
+            response = llm_with_tools.invoke(messages_with_system)
+        except TimeoutError as exc:
+            logger.warning("%s LLM invoke timed out: %s", agent_name, exc)
+            return {
+                "messages": [
+                    AIMessage(
+                        content=(
+                            f"[TIMEOUT] Agent '{agent_name}' could not complete: {exc}. "
+                            "Preserving prior results without issuing another blocking retry."
+                        )
+                    )
+                ]
+            }
 
         if not is_empty_response(response):
             return {"messages": [response]}
@@ -459,10 +472,14 @@ def invoke_with_retry(
     from bioagents.prompts.tool_context import selected_system_messages
 
     messages_with_system = selected_system_messages(messages_with_system, agent_name=agent_name)
-
-    messages_with_system = selected_system_messages(messages_with_system)
+    timed_out_err: TimeoutError | None = None
     for attempt in range(max_retries + 1):
-        response = llm.invoke(messages_with_system)
+        try:
+            response = llm.invoke(messages_with_system)
+        except TimeoutError as exc:
+            logger.warning("%s LLM invoke timed out: %s", agent_name, exc)
+            timed_out_err = exc
+            break
 
         if not is_empty_response(response):
             return {"messages": [response]}
@@ -484,10 +501,13 @@ def invoke_with_retry(
 
     best = extract_best_content(messages_with_system)
     if best:
+        reason_label = f"{agent_name} timeout" if timed_out_err else f"{agent_name} failure"
         fallback = (
-            f"[Auto-generated summary due to {agent_name} failure]\n\n"
+            f"[Auto-generated summary due to {reason_label}]\n\n"
             f"The following content was produced during this workflow:\n\n{best}"
         )
+    elif timed_out_err:
+        fallback = f"[TIMEOUT] Agent '{agent_name}' could not complete: {timed_out_err}."
     else:
         fallback = (
             f"I was unable to generate a response for this request. "
