@@ -224,10 +224,12 @@ class NcbiGeneSummaryNode(WorkflowNode):
             "retmax": 5,
         }
         try:
-            r = requests.get(
+            from bioagents.tools.literature_tools import _throttled_ncbi_get
+
+            r = _throttled_ncbi_get(
                 f"{base}/esearch.fcgi",
                 params=esearch_params,
-                timeout=self._timeout,
+                timeout=int(self._timeout),
             )
             r.raise_for_status()
             search = r.json()
@@ -243,10 +245,10 @@ class NcbiGeneSummaryNode(WorkflowNode):
                 "id": str(gid),
                 "retmode": "json",
             }
-            r2 = requests.get(
+            r2 = _throttled_ncbi_get(
                 f"{base}/esummary.fcgi",
                 params=esummary_params,
-                timeout=self._timeout,
+                timeout=int(self._timeout),
             )
             r2.raise_for_status()
             summ = r2.json()

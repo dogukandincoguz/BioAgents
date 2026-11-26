@@ -1,5 +1,6 @@
 """Literature search tools for PubMed, arXiv, and bioRxiv."""
 
+import contextlib
 import json
 import os
 import threading
@@ -46,7 +47,16 @@ def _throttled_ncbi_get(url: str, params: dict, timeout: int = 15) -> requests.R
                 and status in (429, 500, 502, 503, 504)
                 and attempt < max_retries
             ):
-                time.sleep(backoff_delays[attempt])
+                delay = backoff_delays[attempt]
+                headers = getattr(response, "headers", None)
+                if status == 429 and isinstance(headers, dict):
+                    raw_retry_after = headers.get("Retry-After") or headers.get("retry-after")
+                    if raw_retry_after is not None:
+                        with contextlib.suppress(TypeError, ValueError):
+                            delay = max(delay, min(float(raw_retry_after), 15.0))
+                with _PUBMED_LOCK:
+                    _LAST_PUBMED_REQUEST_TS = max(_LAST_PUBMED_REQUEST_TS, time.time() + delay)
+                time.sleep(delay)
                 continue
             return response
         except requests.exceptions.RequestException:
