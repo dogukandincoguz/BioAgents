@@ -134,9 +134,13 @@ class ResilientKernelMixin:
             for key, value in parse_qsl(parts.query, keep_blank_values=True)
             if key != "session_id"
         ]
-        query.append(("session_id", uuid.uuid4().hex))
+        session_id = uuid.uuid4().hex
+        query.append(("session_id", session_id))
         target = urlunsplit(parts._replace(query=urlencode(query)))
-        return create_connection(target, timeout=30)
+        ws = create_connection(target, timeout=30)
+        with contextlib.suppress(Exception):
+            ws._bioagents_session_id = session_id
+        return ws
 
     def _create_kernel(self) -> str:
         return str(_create_kernel_http(f"{self.base_url}/api/kernels", self.logger))

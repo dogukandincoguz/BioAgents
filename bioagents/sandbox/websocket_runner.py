@@ -11,6 +11,7 @@ import math
 import pickle  # nosec B403
 import pickletools  # nosec B403
 import time
+import uuid
 from queue import Empty, Full, Queue
 from threading import Event, Thread
 
@@ -102,6 +103,35 @@ _IDLE_GRACE_SEC = 5.0
 _IDLE_GRACE_MIN_BUDGET_SEC = 10.0
 
 
+def _send_execute_request_matching_session(code: str, ws) -> str:
+    """Send execute_request with explicit shell channel and matching WebSocket session_id."""
+    session_id = getattr(ws, "_bioagents_session_id", None)
+    if not session_id:
+        return str(_websocket_send_execute_request(code, ws))
+    msg_id = str(uuid.uuid4())
+    execute_request = {
+        "channel": "shell",
+        "header": {
+            "msg_id": msg_id,
+            "username": "anonymous",
+            "session": str(session_id),
+            "msg_type": "execute_request",
+            "version": "5.0",
+        },
+        "parent_header": {},
+        "metadata": {},
+        "content": {
+            "code": code,
+            "silent": False,
+            "store_history": True,
+            "user_expressions": {},
+            "allow_stdin": False,
+        },
+    }
+    ws.send(json.dumps(execute_request))
+    return msg_id
+
+
 def run_code_over_websocket(code, ws, logger, *, timeout=None) -> CodeOutput:
     """Complete on a matching shell reply without waiting for IOPub idle.
 
@@ -142,7 +172,7 @@ def run_code_over_websocket(code, ws, logger, *, timeout=None) -> CodeOutput:
                 return
 
     try:
-        msg_id = _websocket_send_execute_request(code, ws)
+        msg_id = _send_execute_request_matching_session(code, ws)
         reader = Thread(target=receive, name="bioagents-jupyter-reader", daemon=True)
         reader.start()
         result = None
