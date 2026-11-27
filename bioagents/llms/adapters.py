@@ -214,10 +214,10 @@ class LangChainModelAdapter(Model):
                         "Thoughts: No Python code block was emitted yet. Writing executable "
                         "Python code now instead of prose.\n"
                         "```python\n"
-                        'print("REMINDER: You responded with plain text instead of a ```python``` '
-                        "code block. No computation has run yet. Emit a fenced ```python ... ``` "
-                        "block that executes the task now, and call final_answer() only AFTER "
-                        'real code execution succeeds.")\n'
+                        'print("REMINDER: You responded with plain text instead of a fenced Python '
+                        "code block. No computation has run yet. Emit a fenced Python code block "
+                        "that executes the task now, and call final_answer() only AFTER real code "
+                        'execution succeeds.")\n'
                         "```"
                     )
                 else:

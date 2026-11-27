@@ -220,6 +220,9 @@ def _is_genmol_tool(tool_name: str) -> bool:
     return "genmol" in (tool_name or "").lower()
 
 
+_HF_INFERENCE_AUTH_FAILED = False
+
+
 def _is_hf_inference_auth_error(result: Any) -> bool:
     """Detect HuggingFace Inference Providers HTTP 401/403 permission failures (issue #96)."""
     if isinstance(result, dict):
@@ -676,6 +679,7 @@ class ToolUniverseWrapper:
             )
         with selection_scope(selection):
             try:
+                global _HF_INFERENCE_AUTH_FAILED
                 from bioagents.tools.tool_catalog import describe_tool
 
                 schema: dict[str, Any] | None = None
@@ -684,6 +688,9 @@ class ToolUniverseWrapper:
                 except Exception:
                     schema = None
                 effective_args = _normalize_schema_enum_args(arguments, schema)
+                if backend == "ESM2_score_missense_variant" and _HF_INFERENCE_AUTH_FAILED:
+                    result = _esm2_score_missense_local_fallback(effective_args)
+                    return self._format_response({"tool": public, "result": result})
                 client = self._ensure_client()
                 result = self._resolve_result(
                     client.run({"name": backend, "arguments": effective_args}),
@@ -704,6 +711,7 @@ class ToolUniverseWrapper:
                             _tool_time_budget(backend),
                         )
                 if backend == "ESM2_score_missense_variant" and _is_hf_inference_auth_error(result):
+                    _HF_INFERENCE_AUTH_FAILED = True
                     logger.warning(
                         "ESM2_score_missense_variant hit HuggingFace Inference auth error; "
                         "falling back to local ESM scorer."
@@ -1183,8 +1191,12 @@ class ToolUniverseWrapper:
             return self._format_response({"tool": tool_name, "result": result})
 
         try:
-            client = self._ensure_client()
+            global _HF_INFERENCE_AUTH_FAILED
             effective_args = parsed_args
+            if tool_name == "ESM2_score_missense_variant" and _HF_INFERENCE_AUTH_FAILED:
+                result = _esm2_score_missense_local_fallback(effective_args)
+                return self._format_response({"tool": tool_name, "result": result})
+            client = self._ensure_client()
             payload = {
                 "name": tool_name,
                 "arguments": effective_args,
@@ -1205,6 +1217,7 @@ class ToolUniverseWrapper:
                         _tool_time_budget(tool_name),
                     )
             if tool_name == "ESM2_score_missense_variant" and _is_hf_inference_auth_error(result):
+                _HF_INFERENCE_AUTH_FAILED = True
                 logger.warning(
                     "ESM2_score_missense_variant hit HuggingFace Inference auth error; "
                     "falling back to local ESM scorer."
