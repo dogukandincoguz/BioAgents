@@ -2,6 +2,7 @@
 
 import contextlib
 import importlib.util
+import json
 import os
 import re
 from pathlib import Path
@@ -121,6 +122,93 @@ def extract_current_instruction(messages: list) -> str | None:
     return None
 
 
+_HANDOFF_ENTRY_MAX_CHARS = 50_000
+_HANDOFF_TOTAL_MAX_CHARS = 250_000
+
+
+def _to_project_relative(path: Path) -> str:
+    """Return a path relative to project cwd when inside it (works in Docker /app and host)."""
+    try:
+        project_root = Path.cwd()
+        if path.is_absolute():
+            rel_path = os.path.relpath(str(path), project_root)
+            return str(path) if ".." in rel_path else rel_path
+    except Exception:
+        return str(path)
+    return str(path)
+
+
+def persist_handoff_context(messages: list) -> str | None:
+    """Persist prior agent tool outputs and reports for code agents outside output_dir.
+
+    Writes ``_handoff_context.json`` under ``BIOAGENTS_SANDBOX_DIR`` (per-run isolated,
+    mounted inside Docker, and strictly outside ``default/001_<task>/`` so it never
+    pollutes deliverable artifact counts). Returns a project-relative path, or ``None``
+    when ``BIOAGENTS_SANDBOX_DIR`` is unset or no prior outputs exist.
+    """
+    sandbox_dir_raw = os.getenv("BIOAGENTS_SANDBOX_DIR", "").strip()
+    if not sandbox_dir_raw or not messages:
+        return None
+
+    from bioagents.agents.supervisor_completion import current_turn_start
+
+    start_idx = current_turn_start(messages)
+    entries: list[dict[str, Any]] = []
+    total_chars = 0
+
+    for msg in messages[start_idx:]:
+        if total_chars >= _HANDOFF_TOTAL_MAX_CHARS:
+            break
+        if isinstance(msg, ToolMessage):
+            raw = str(msg.content or "").strip()
+            if not raw:
+                continue
+            budget = min(_HANDOFF_ENTRY_MAX_CHARS, _HANDOFF_TOTAL_MAX_CHARS - total_chars)
+            snippet = raw[:budget]
+            entries.append(
+                {
+                    "kind": "tool_result",
+                    "name": str(getattr(msg, "name", "") or "tool"),
+                    "truncated": len(raw) > len(snippet),
+                    "total_chars": len(raw),
+                    "content": snippet,
+                }
+            )
+            total_chars += len(snippet)
+        elif isinstance(msg, AIMessage):
+            agent_name = str(getattr(msg, "name", "") or "")
+            if agent_name.lower() == "supervisor":
+                continue
+            raw = str(msg.content or "").strip()
+            if len(raw) < 40:
+                continue
+            budget = min(_HANDOFF_ENTRY_MAX_CHARS, _HANDOFF_TOTAL_MAX_CHARS - total_chars)
+            snippet = raw[:budget]
+            entries.append(
+                {
+                    "kind": "agent_message",
+                    "name": agent_name or "agent",
+                    "truncated": len(raw) > len(snippet),
+                    "total_chars": len(raw),
+                    "content": snippet,
+                }
+            )
+            total_chars += len(snippet)
+
+    if not entries:
+        return None
+
+    try:
+        base = Path(sandbox_dir_raw)
+        base.mkdir(parents=True, exist_ok=True)
+        target = base / "_handoff_context.json"
+        payload = {"entry_count": len(entries), "entries": entries}
+        target.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        return _to_project_relative(target)
+    except OSError:
+        return None
+
+
 def extract_available_data(messages: list) -> list[str]:
     """
     Extract available data from recent messages.
@@ -133,17 +221,26 @@ def extract_available_data(messages: list) -> list[str]:
     """
     available_data = []
 
-    for msg in messages[-6:]:
+    for msg in messages[-8:]:
         if isinstance(msg, ToolMessage):
-            content = str(msg.content)
+            content = str(msg.content or "").strip()
+            if not content:
+                continue
             tool_name = getattr(msg, "name", "tool")
-            if len(content) < 1000:
+            if len(content) <= 2500:
                 available_data.append(f"Data from {tool_name}: {content}")
+            else:
+                available_data.append(
+                    f"Data from {tool_name} ({len(content):,} chars, preview): "
+                    f"{content[:1500]} ... [see _handoff_context.json for full payload]"
+                )
         elif isinstance(msg, AIMessage):
-            content = str(msg.content)
-            if len(content) < 500 and any(
+            content = str(msg.content or "").strip()
+            if not content:
+                continue
+            if len(content) <= 1200 and any(
                 keyword in content.lower()
-                for keyword in ["retrieved", "fetched", "sequence", "data", "found"]
+                for keyword in ["retrieved", "fetched", "sequence", "data", "found", "smiles"]
             ):
                 available_data.append(f"Context: {content}")
 
@@ -155,6 +252,7 @@ def build_task_with_output_dir(
     available_data: list[str],
     output_dir: str | None,
     current_instruction: str | None = None,
+    handoff_context_path: str | None = None,
 ) -> str:
     """
     Build the task string for the coder agent with output directory instructions.
@@ -179,6 +277,15 @@ def build_task_with_output_dir(
 
     if available_data:
         task_parts.append("\nAVAILABLE DATA/CONTEXT:\n" + "\n".join(available_data[-3:]))
+
+    if handoff_context_path:
+        task_parts.append(
+            "\n[PRIOR AGENT DATA FILE]\n"
+            f"Full tool outputs and reports from earlier agents in this run are saved at:\n"
+            f"{handoff_context_path}\n"
+            "Load this JSON file directly in Step 1 (e.g. `json.loads(Path(...).read_text())`) "
+            "instead of searching console logs or workspace directories."
+        )
 
     # System prompt is already passed to CodeAgent via instructions parameter,
     # so we don't need to include it in the task description to avoid cluttering logs

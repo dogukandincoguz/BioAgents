@@ -25,7 +25,9 @@ import json
 import logging
 import math
 import re
+from collections import OrderedDict
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from langchain_core.tools import tool
@@ -152,17 +154,45 @@ def _window(seq_len: int, pos: int) -> tuple[int, int]:
     return start, start + MAX_ESM_SEQUENCE_LENGTH
 
 
+_POSITION_LOGPROB_CACHE_MAX = 512
+_POSITION_LOGPROB_CACHE: OrderedDict[tuple[int, str, str, int, str], Any] = OrderedDict()
+_POSITION_LOGPROB_LOCK = Lock()
+
+
 def _position_logprobs(
     handle: EsmModelHandle, seq: str, positions: list[int], method: str
 ) -> dict[int, Any]:
-    """Return {position: log-softmax vector over the vocab} for each 1-based position."""
+    """Return {position: log-softmax vector over the vocab} for each 1-based position.
+
+    Caches per-position CPU log-probabilities keyed by ``(id(handle), model_name, seq,
+    pos, method)`` so single-mutation loops across 19 substitutions at the same site run
+    only one forward pass per site instead of 19 (0 GPU VRAM pinned).
+    """
     import torch
 
+    out: dict[int, Any] = {}
+    missing: list[int] = []
+    handle_id = id(handle)
+    model_name = handle.model_name
+
+    with _POSITION_LOGPROB_LOCK:
+        for pos in positions:
+            key = (handle_id, model_name, seq, pos, method)
+            cached = _POSITION_LOGPROB_CACHE.get(key)
+            if cached is not None:
+                _POSITION_LOGPROB_CACHE.move_to_end(key)
+                out[pos] = cached
+            else:
+                missing.append(pos)
+
+    if not missing:
+        return out
+
     by_window: dict[tuple[int, int], list[int]] = {}
-    for pos in positions:
+    for pos in missing:
         by_window.setdefault(_window(len(seq), pos), []).append(pos)
 
-    out: dict[int, Any] = {}
+    computed: dict[int, Any] = {}
     for (start, end), window_positions in by_window.items():
         ids = handle.encode(seq[start:end])
         # Residue at 1-based ``pos`` sits at token index (pos - start) (index 0 is <cls>).
@@ -170,7 +200,7 @@ def _position_logprobs(
             with torch.no_grad():
                 logits = handle.logits(ids)[0]
             for pos in window_positions:
-                out[pos] = torch.log_softmax(logits[pos - start], dim=-1)
+                computed[pos] = torch.log_softmax(logits[pos - start], dim=-1).detach().cpu()
             continue
         for i in range(0, len(window_positions), _MASKED_BATCH_SIZE):
             chunk = window_positions[i : i + _MASKED_BATCH_SIZE]
@@ -180,7 +210,16 @@ def _position_logprobs(
             with torch.no_grad():
                 logits = handle.logits(batch)
             for row, pos in enumerate(chunk):
-                out[pos] = torch.log_softmax(logits[row, pos - start], dim=-1)
+                computed[pos] = torch.log_softmax(logits[row, pos - start], dim=-1).detach().cpu()
+
+    with _POSITION_LOGPROB_LOCK:
+        for pos, vec in computed.items():
+            key = (handle_id, model_name, seq, pos, method)
+            _POSITION_LOGPROB_CACHE[key] = vec
+            _POSITION_LOGPROB_CACHE.move_to_end(key)
+            while len(_POSITION_LOGPROB_CACHE) > _POSITION_LOGPROB_CACHE_MAX:
+                _POSITION_LOGPROB_CACHE.popitem(last=False)
+            out[pos] = vec
     return out
 
 

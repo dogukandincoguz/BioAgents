@@ -95,6 +95,13 @@ def execution_timeout_seconds() -> float:
     return cell_execution_timeout_sec()
 
 
+#: Grace period to wait for a missing ``execute_reply`` after a matching ``busy`` -> ``idle``
+#: transition on IOPub before returning captured outputs instead of hanging until cell timeout.
+_IDLE_GRACE_SEC = 5.0
+#: Minimum cell timeout budget required to enable the idle-grace fallback (keeps fast tests strict).
+_IDLE_GRACE_MIN_BUDGET_SEC = 10.0
+
+
 def run_code_over_websocket(code, ws, logger, *, timeout=None) -> CodeOutput:
     """Complete on a matching shell reply without waiting for IOPub idle.
 
@@ -141,15 +148,38 @@ def run_code_over_websocket(code, ws, logger, *, timeout=None) -> CodeOutput:
         result = None
         is_final_answer = False
         saw_reply = False
+        saw_busy = False
+        idle_since: float | None = None
         while not saw_reply:
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
                 raise TimeoutError(
                     f"Jupyter execution exceeded {budget:g}s; completion was not confirmed"
                 )
+            wait_timeout = remaining
+            if budget >= _IDLE_GRACE_MIN_BUDGET_SEC and saw_busy and idle_since is not None:
+                grace_remaining = _IDLE_GRACE_SEC - (now - idle_since)
+                if grace_remaining <= 0:
+                    logger.log(
+                        f"Jupyter kernel transitioned busy->idle for request {msg_id[:8]} "
+                        f"but no execute_reply arrived within {_IDLE_GRACE_SEC:g}s; "
+                        "completing with captured outputs."
+                    )
+                    break
+                wait_timeout = min(remaining, grace_remaining)
             try:
-                raw = messages.get(timeout=remaining)
+                raw = messages.get(timeout=wait_timeout)
             except Empty as exc:
+                if budget >= _IDLE_GRACE_MIN_BUDGET_SEC and saw_busy and idle_since is not None:
+                    if (time.monotonic() - idle_since) >= (_IDLE_GRACE_SEC - 1e-3):
+                        logger.log(
+                            f"Jupyter kernel transitioned busy->idle for request {msg_id[:8]} "
+                            f"but no execute_reply arrived within {_IDLE_GRACE_SEC:g}s; "
+                            "completing with captured outputs."
+                        )
+                        break
+                    continue
                 raise TimeoutError(
                     f"Jupyter execution exceeded {budget:g}s; completion was not confirmed"
                 ) from exc
@@ -170,6 +200,14 @@ def run_code_over_websocket(code, ws, logger, *, timeout=None) -> CodeOutput:
             if kind == "status" and content.get("execution_state") in ("dead", "restarting"):
                 raise RemoteExecutionError(f"Kernel entered {content['execution_state']} state")
             if parent != msg_id:
+                continue
+            if kind == "status":
+                exec_state = content.get("execution_state")
+                if exec_state == "busy":
+                    saw_busy = True
+                    idle_since = None
+                elif exec_state == "idle" and saw_busy:
+                    idle_since = time.monotonic()
                 continue
             if kind == "stream":
                 text = content.get("text", "")

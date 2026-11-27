@@ -449,3 +449,18 @@ def test_setup_has_its_own_budget_when_user_cells_have_short_timeout(executor, m
     monkeypatch.setattr(executor, "_raw_execute", execute)
     executor._apply_setup()
     assert execute.call_args.kwargs["timeout"] == 30
+
+
+def test_busy_then_idle_completes_after_grace_when_execute_reply_missing(monkeypatch):
+    monkeypatch.setattr(runner, "_IDLE_GRACE_SEC", 0.05)
+    monkeypatch.setattr(runner, "_IDLE_GRACE_MIN_BUDGET_SEC", 0.1)
+    socket = FakeSocket(
+        [
+            message("status", {"execution_state": "busy"}),
+            message("stream", {"text": "done\n"}),
+            message("status", {"execution_state": "idle"}),
+        ]
+    )
+    out = runner.run_code_over_websocket("print('done')", socket, Mock(), timeout=1.0)
+    assert out.logs == "done\n"
+    assert socket.aborted.is_set()

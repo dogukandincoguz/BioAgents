@@ -26,6 +26,7 @@ from bioagents.sandbox.coder_helpers import (
     extract_original_query,
     format_coder_result,
     infer_output_dir,
+    persist_handoff_context,
 )
 from bioagents.sandbox.time_budget import set_recovery_roots
 from bioagents.tools.selected_runtime import bind_agent_node, code_agent_tools
@@ -131,6 +132,7 @@ def create_ml_node(agent: CodeAgent) -> Callable:
             available_data,
             output_dir,
             current_instruction=extract_current_instruction(messages),
+            handoff_context_path=persist_handoff_context(messages),
         )
         started_at = time.time()
 

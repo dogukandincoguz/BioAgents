@@ -340,3 +340,60 @@ class TestCheckFinishIfCodeAgentSubstantiveRepeat:
         ]
         ok, _ = check_finish_if_code_agent_substantive_repeat(msgs)
         assert ok is False
+
+
+def test_persist_handoff_context_writes_under_sandbox_dir(tmp_path, monkeypatch):
+    import json
+
+    from bioagents.sandbox.coder_helpers import persist_handoff_context
+
+    monkeypatch.delenv("BIOAGENTS_SANDBOX_DIR", raising=False)
+    msgs = [
+        HumanMessage(content="Generate 100 molecules"),
+        ToolMessage(content='{"molecules": ["CCO", "CCC"]}' * 80, tool_call_id="t1", name="genmol"),
+        AIMessage(
+            content="Generated 100 candidate molecules from capivasertib seed.",
+            name="ProteinDesign",
+        ),
+    ]
+    assert persist_handoff_context(msgs) is None
+
+    monkeypatch.setenv("BIOAGENTS_SANDBOX_DIR", str(tmp_path))
+    rel_path = persist_handoff_context(msgs)
+    assert rel_path is not None
+    saved = tmp_path / "_handoff_context.json"
+    assert saved.is_file()
+    payload = json.loads(saved.read_text(encoding="utf-8"))
+    assert payload["entry_count"] == 2
+    assert payload["entries"][0]["name"] == "genmol"
+
+
+def test_esm_position_logprobs_caches_per_handle():
+    import torch
+
+    from bioagents.tools import esm_tools
+
+    class FakeHandle:
+        model_name = "fake/esm1b"
+        mask_id = 32
+
+        def __init__(self):
+            self.calls = 0
+
+        def encode(self, seq: str):
+            return torch.zeros((1, len(seq) + 2), dtype=torch.long)
+
+        def logits(self, batch):
+            self.calls += 1
+            return torch.ones((batch.shape[0], batch.shape[1], 33), dtype=torch.float32)
+
+    h1 = FakeHandle()
+    first = esm_tools._position_logprobs(h1, "ACDEFG", [2], "masked_marginal")
+    second = esm_tools._position_logprobs(h1, "ACDEFG", [2], "masked_marginal")
+    assert h1.calls == 1
+    assert first[2].device.type == "cpu"
+    assert torch.allclose(first[2], second[2])
+
+    h2 = FakeHandle()
+    esm_tools._position_logprobs(h2, "ACDEFG", [2], "masked_marginal")
+    assert h2.calls == 1

@@ -27,6 +27,7 @@ from bioagents.sandbox.coder_helpers import (
     extract_original_query,
     format_coder_result,
     infer_output_dir,
+    persist_handoff_context,
     serialize_code_agent_steps,
     summarize_code_agent_steps,
 )
@@ -183,6 +184,7 @@ def create_coder_node(agent: CodeAgent) -> Callable:
             available_data,
             output_dir,
             current_instruction=extract_current_instruction(messages),
+            handoff_context_path=persist_handoff_context(messages),
         )
         started_at = time.time()
 
