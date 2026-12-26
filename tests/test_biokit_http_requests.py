@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -26,6 +27,7 @@ from biokit._http import (
     HttpClient,
     HttpError,
     _HostLimiter,
+    _parse_retry_after,
 )
 
 if TYPE_CHECKING:
@@ -692,3 +694,317 @@ def test_a_redirect_across_hosts_adopts_the_new_hosts_limiter(
 
     # Assert
     assert waited == ["ncbi"]
+
+
+# --------------------------------------------------------------------------
+# JSON POST & idempotency
+# --------------------------------------------------------------------------
+
+
+def test_post_json_sends_payload_and_never_caches(tmp_path: Path, no_sleeping: list[float]) -> None:
+    """post_json must transmit JSON body + headers, parse JSON, and bypass disk cache."""
+    # Arrange
+    client, session = _client(
+        FakeResponse(text=json.dumps({"columns": ["id"], "rows": [{"id": "uniprot:P00519"}]})),
+        FakeResponse(text="null"),
+        cache_dir=tmp_path,
+    )
+    payload = {"query": "MATCH (n) RETURN n.id", "limit": 1}
+
+    # Act
+    first = client.post_json(
+        URL,
+        payload,
+        headers={"Authorization": "Bearer secret", "Accept": "application/json"},
+    )
+    second = client.post_json(URL, payload)
+
+    # Assert
+    assert first == {"columns": ["id"], "rows": [{"id": "uniprot:P00519"}]}
+    assert second is None
+    assert len(session.calls) == 2
+    assert session.calls[0]["method"] == "POST"
+    assert session.calls[0]["json"] == payload
+    assert session.calls[0]["data"] is None
+    assert session.calls[0]["params"] is None
+    assert session.calls[0]["headers"] == {
+        "Authorization": "Bearer secret",
+        "Accept": "application/json",
+    }
+    assert list(tmp_path.iterdir()) == []
+    assert no_sleeping == []
+
+
+@pytest.mark.parametrize(
+    ("scripted", "expected_status", "match"),
+    [
+        (FakeResponse(status_code=429, text="rate limited"), 429, "429 from"),
+        (FakeResponse(status_code=503, text="busy"), 503, "503 from"),
+        (requests.ConnectionError("reset"), None, f"POST {URL} failed: reset"),
+        (FakeResponse(status_code=200, text="<html>oops</html>"), None, "Unparseable body from"),
+    ],
+)
+def test_non_idempotent_post_json_does_not_retry(
+    scripted: FakeResponse | Exception,
+    expected_status: int | None,
+    match: str,
+    no_sleeping: list[float],
+) -> None:
+    """Default post_json(idempotent=False) must fail on the first transient failure."""
+    # Arrange
+    client, session = _client(scripted, FakeResponse(text='{"ok": true}'))
+
+    # Act / Assert
+    with pytest.raises(HttpError, match=re.escape(match)) as exc_info:
+        client.post_json(URL, {"k": "v"})
+
+    assert exc_info.value.transient is True
+    assert exc_info.value.status == expected_status
+    assert len(session.calls) == 1
+    assert no_sleeping == []
+
+
+def test_idempotent_post_json_retries_transient_failures_and_succeeds(
+    no_sleeping: list[float],
+) -> None:
+    """Read-only JSON POSTs (idempotent=True) retry 429, 5xx, timeouts, and bad JSON."""
+    # Arrange
+    client, session = _client(
+        FakeResponse(status_code=429, headers={"Retry-After": "2"}),
+        FakeResponse(status_code=503),
+        requests.Timeout("read timed out"),
+        FakeResponse(status_code=200, text="<html>gateway</html>"),
+        FakeResponse(status_code=200, text=json.dumps({"rows": [1, 2]})),
+    )
+
+    # Act
+    result = client.post_json(URL, {"query": "RETURN 1"}, idempotent=True)
+
+    # Assert
+    assert result == {"rows": [1, 2]}
+    assert len(session.calls) == 5
+    assert no_sleeping[0] == 2.0
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 403])
+def test_idempotent_post_json_fails_fast_on_client_errors(
+    status_code: int, no_sleeping: list[float]
+) -> None:
+    """4xx errors are caller errors and must never be retried even when idempotent=True."""
+    # Arrange
+    client, session = _client(
+        FakeResponse(status_code=status_code, text="bad request"),
+        FakeResponse(text='{"ok": true}'),
+    )
+
+    # Act / Assert
+    with pytest.raises(HttpError, match=f"{status_code} from") as exc_info:
+        client.post_json(URL, {"query": "BAD"}, idempotent=True)
+
+    assert exc_info.value.status == status_code
+    assert exc_info.value.transient is False
+    assert len(session.calls) == 1
+    assert no_sleeping == []
+
+
+# --------------------------------------------------------------------------
+# Redirect hardening (POST rewrite & cross-host credential stripping)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status_code", [301, 302, 303])
+def test_post_json_redirect_301_302_303_rewrites_to_get_and_drops_body(
+    status_code: int, no_sleeping: list[float]
+) -> None:
+    """RFC 9110: 301/302/303 after POST converts to GET without body or body headers."""
+    # Arrange
+    target = "https://www.ebi.ac.uk/final"
+    caller_headers = {
+        "Authorization": "Bearer tok",
+        "Content-Type": "application/json",
+        "Content-Length": "16",
+        "Accept": "application/json",
+    }
+    client, session = _client(
+        FakeResponse(status_code=status_code, headers={"Location": target}, redirect=True),
+        FakeResponse(text=json.dumps({"ok": True})),
+    )
+
+    # Act
+    result = client.post_json(URL, {"x": 1}, headers=caller_headers)
+
+    # Assert
+    assert result == {"ok": True}
+    assert len(session.calls) == 2
+    assert session.calls[1]["method"] == "GET"
+    assert session.calls[1]["url"] == target
+    assert session.calls[1]["json"] is None
+    assert session.calls[1]["data"] is None
+    assert session.calls[1]["headers"] == {
+        "Authorization": "Bearer tok",
+        "Accept": "application/json",
+    }
+    # Caller's original dict must not be mutated.
+    assert "Content-Type" in caller_headers
+    assert no_sleeping == []
+
+
+def test_post_text_redirect_302_rewrites_to_get_and_drops_form_data(
+    no_sleeping: list[float],
+) -> None:
+    """Form POSTs must also drop data on 302 redirects."""
+    # Arrange
+    client, session = _client(
+        FakeResponse(status_code=302, headers={"Location": "/done"}, redirect=True),
+        FakeResponse(text="ok"),
+    )
+
+    # Act
+    body = client.post_text(URL, data={"a": "1"}, headers={"content-type": "text/plain"})
+
+    # Assert
+    assert body == "ok"
+    assert session.calls[1]["method"] == "GET"
+    assert session.calls[1]["data"] is None
+    assert "content-type" not in session.calls[1]["headers"]
+
+
+@pytest.mark.parametrize("status_code", [307, 308])
+def test_post_json_redirect_307_308_preserves_method_and_payload(
+    status_code: int, no_sleeping: list[float]
+) -> None:
+    """307/308 redirects must keep POST method, JSON body, and Content-Type."""
+    # Arrange
+    target = "https://www.ebi.ac.uk/v2/cypher"
+    payload = {"query": "RETURN 1"}
+    client, session = _client(
+        FakeResponse(
+            status_code=status_code,
+            headers={"Location": target},
+            redirect=(status_code == 307),
+            permanent=(status_code == 308),
+        ),
+        FakeResponse(text=json.dumps({"rows": [1]})),
+    )
+
+    # Act
+    result = client.post_json(
+        URL,
+        payload,
+        headers={"Content-Type": "application/json", "Authorization": "Bearer tok"},
+    )
+
+    # Assert
+    assert result == {"rows": [1]}
+    assert session.calls[1]["method"] == "POST"
+    assert session.calls[1]["url"] == target
+    assert session.calls[1]["json"] == payload
+    assert session.calls[1]["headers"] == {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer tok",
+    }
+
+
+def test_cross_host_redirect_strips_sensitive_headers_but_keeps_safe_ones(
+    no_sleeping: list[float],
+) -> None:
+    """Credentials must never follow a redirect onto a different host, even if allowed."""
+    # Arrange
+    target = "https://eutils.ncbi.nlm.nih.gov/entry"
+    client, session = _client(
+        FakeResponse(status_code=302, headers={"Location": target}, redirect=True),
+        FakeResponse(text=json.dumps({"ok": True})),
+        hosts=("www.ebi.ac.uk", "eutils.ncbi.nlm.nih.gov"),
+    )
+
+    # Act
+    result = client.get_json(
+        URL,
+        headers={
+            "authorization": "Bearer secret",
+            "Cookie": "sid=123",
+            "Proxy-Authorization": "Basic abc",
+            "Accept": "application/json",
+        },
+    )
+
+    # Assert
+    assert result == {"ok": True}
+    assert session.calls[1]["url"] == target
+    assert session.calls[1]["headers"] == {"Accept": "application/json"}
+
+
+def test_redirect_to_disallowed_host_is_refused_before_second_request(
+    no_sleeping: list[float],
+) -> None:
+    """A redirect to an unapproved host must fail immediately without leaking headers."""
+    # Arrange
+    client, session = _client(
+        FakeResponse(
+            status_code=302,
+            headers={"Location": "https://evil.example.com/steal"},
+            redirect=True,
+        ),
+    )
+
+    # Act / Assert
+    with pytest.raises(HttpError, match="Refusing"):
+        client.post_json(URL, {"q": 1}, headers={"Authorization": "Bearer secret"})
+
+    assert len(session.calls) == 1
+
+
+# --------------------------------------------------------------------------
+# Retry-After parsing (numeric & HTTP-date)
+# --------------------------------------------------------------------------
+
+
+def test_retry_after_http_date_sleeps_exact_remaining_seconds(
+    monkeypatch: pytest.MonkeyPatch, no_sleeping: list[float]
+) -> None:
+    """HTTP-date Retry-After headers must be parsed against UTC wall clock."""
+
+    class _FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return datetime(2026, 12, 26, 15, 0, 0, tzinfo=tz or UTC)
+
+    # Arrange
+    monkeypatch.setattr("biokit._http.datetime", _FrozenDateTime)
+    client, _ = _client(
+        FakeResponse(
+            status_code=429,
+            headers={"Retry-After": "Sat, 26 Dec 2026 15:00:10 GMT"},
+        ),
+        FakeResponse(text='{"ok": true}'),
+    )
+
+    # Act
+    result = client.get_json(URL)
+
+    # Assert
+    assert result == {"ok": True}
+    assert no_sleeping == [pytest.approx(10.0)]
+
+
+def test_parse_retry_after_handles_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Blank, past, naive, negative, non-finite, and invalid headers behave safely."""
+
+    class _FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return datetime(2026, 12, 26, 15, 0, 0, tzinfo=tz or UTC)
+
+    monkeypatch.setattr("biokit._http.datetime", _FrozenDateTime)
+
+    assert _parse_retry_after(None) is None
+    assert _parse_retry_after("   ") is None
+    assert _parse_retry_after("3.5") == pytest.approx(3.5)
+    assert _parse_retry_after("-4") == 0.0
+    assert _parse_retry_after("nan") is None
+    assert _parse_retry_after("inf") is None
+    assert _parse_retry_after("not-a-date") is None
+    # Past HTTP-date clamps to 0.0 rather than falling back.
+    assert _parse_retry_after("Sat, 26 Dec 2026 14:59:50 GMT") == 0.0
+    # Naive HTTP-date (e.g. -0000) is interpreted as UTC.
+    assert _parse_retry_after("Sat, 26 Dec 2026 15:00:05 -0000") == pytest.approx(5.0)

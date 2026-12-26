@@ -30,11 +30,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import random
 import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -60,6 +63,11 @@ DEFAULT_MAX_RECORDS = 1000
 DEFAULT_MAX_PAGES = 20
 
 RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+
+_REDIRECT_DROP_BODY_STATUS = frozenset({301, 302, 303})
+_SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
+_BODY_HEADERS = frozenset({"content-type", "content-length"})
+_RETRY_SENTINEL = object()
 
 #: Pass as ``cache_ttl`` for a response that never goes stale, such as a PDB
 #: file for a released structure. ``cache_ttl=None`` means *do not cache* —
@@ -130,6 +138,44 @@ class _HostLimiter:
             if delay > 0:
                 time.sleep(delay)
             self._last = time.monotonic()
+
+
+@dataclass
+class _RequestState:
+    """Mutable per-attempt request state updated across redirect hops."""
+
+    method: str
+    url: str
+    host: str
+    params: Mapping[str, Any] | None
+    data: Mapping[str, Any] | None
+    json_body: Any
+    headers: dict[str, str]
+
+
+def _strip_headers(headers: Mapping[str, str], drop: frozenset[str]) -> dict[str, str]:
+    """Return a copy of *headers* omitting keys in *drop* (case-insensitive)."""
+    return {key: value for key, value in headers.items() if key.lower() not in drop}
+
+
+def _parse_retry_after(retry_after: str | None) -> float | None:
+    """Parse an HTTP Retry-After header as delay seconds (numeric or HTTP-date)."""
+    raw = (retry_after or "").strip()
+    if not raw:
+        return None
+    try:
+        seconds = float(raw)
+    except ValueError:
+        pass
+    else:
+        return max(0.0, seconds) if math.isfinite(seconds) else None
+    try:
+        target = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if target.tzinfo is None:
+        target = target.replace(tzinfo=UTC)
+    return max(0.0, (target - datetime.now(tz=UTC)).total_seconds())
 
 
 class HttpClient:
@@ -284,6 +330,85 @@ class HttpClient:
             )
         )
 
+    def post_json(
+        self,
+        url: str,
+        json_body: Any = None,
+        *,
+        timeout: float = DEFAULT_READ_TIMEOUT,
+        budget: float = DEFAULT_TIME_BUDGET,
+        headers: Mapping[str, str] | None = None,
+        idempotent: bool = False,
+    ) -> Any:
+        """POST JSON *json_body* and parse the response as JSON. Never cached.
+
+        Retries on transport errors and retryable HTTP status codes only when
+        *idempotent* is true (for example, read-only query endpoints).
+        """
+        return self._request(
+            "POST",
+            url,
+            json_body=json_body,
+            timeout=timeout,
+            budget=budget,
+            cache_ttl=None,
+            headers=headers,
+            parse=json.loads,
+            retry_on_error=idempotent,
+        )
+
+    def _follow_redirect(self, state: _RequestState, status_code: int, target: str) -> None:
+        """Resolve a redirect in place, guarding hosts, credentials and POST rewrites."""
+        next_url = urllib.parse.urljoin(state.url, target)
+        new_host = self._check_url(next_url)
+        if new_host != state.host:
+            state.headers = _strip_headers(state.headers, _SENSITIVE_HEADERS)
+        if (status_code in _REDIRECT_DROP_BODY_STATUS and state.method == "POST") or (
+            status_code == 303 and state.method not in ("GET", "HEAD")
+        ):
+            state.method = "GET"
+            state.data = None
+            state.json_body = None
+            state.headers = _strip_headers(state.headers, _BODY_HEADERS)
+        state.url = next_url
+        state.host = new_host
+        state.params = None
+
+    def _interpret_response(
+        self,
+        response: requests.Response,
+        url: str,
+        parse: Callable[[str], Any],
+        *,
+        retry_on_error: bool,
+    ) -> tuple[Any, HttpError | None]:
+        """Parse a non-redirect response, returning ``(_RETRY_SENTINEL, err)`` to retry."""
+        if response.status_code in RETRYABLE_STATUS:
+            err = HttpError(
+                f"{response.status_code} from {url}",
+                status=response.status_code,
+                transient=True,
+            )
+            if not retry_on_error:
+                raise err
+            return _RETRY_SENTINEL, err
+
+        if not response.ok:
+            # A malformed query will not fix itself; fail fast and say why.
+            raise HttpError(
+                f"{response.status_code} from {url}: {response.text[:300]}",
+                status=response.status_code,
+            )
+
+        try:
+            return parse(response.text), None
+        except ValueError as exc:
+            # An HTML error page where JSON was promised is transient at EBI.
+            err = HttpError(f"Unparseable body from {url}: {exc}", transient=True)
+            if not retry_on_error:
+                raise err from exc
+            return _RETRY_SENTINEL, err
+
     def _request(
         self,
         method: str,
@@ -291,11 +416,13 @@ class HttpClient:
         *,
         params: Mapping[str, Any] | None = None,
         data: Mapping[str, Any] | None = None,
+        json_body: Any = None,
         timeout: float,
         budget: float,
         cache_ttl: float | None,
         headers: Mapping[str, str] | None,
         parse: Callable[[str], Any],
+        retry_on_error: bool = True,
     ) -> Any:
         host = self._check_url(url)
 
@@ -311,64 +438,64 @@ class HttpClient:
             logger.debug("cache hit %s %s", method, url)
             return parse(cached) if isinstance(cached, str) else cached
 
-        limiter = self._limiters.get(host)
+        state = _RequestState(
+            method=method,
+            url=url,
+            host=host,
+            params=params,
+            data=data,
+            json_body=json_body,
+            headers=dict(headers or {}),
+        )
         deadline = time.monotonic() + budget
         last: Exception | None = None
 
         for attempt in range(1, self.max_retries + 1):
             if time.monotonic() >= deadline:
                 break
+            limiter = self._limiters.get(state.host)
             if limiter is not None:
                 limiter.wait()
             try:
                 response = self._session.request(
-                    method,
-                    url,
-                    params=params,
-                    data=data,
-                    headers=dict(headers or {}),
+                    state.method,
+                    state.url,
+                    params=state.params,
+                    data=state.data,
+                    json=state.json_body,
+                    headers=dict(state.headers),
                     timeout=(DEFAULT_CONNECT_TIMEOUT, timeout),
                     allow_redirects=False,
                 )
             except requests.RequestException as exc:
+                if not retry_on_error:
+                    raise HttpError(
+                        f"{state.method} {state.url} failed: {exc}", transient=True
+                    ) from exc
                 last = exc
                 self._sleep_before_retry(attempt, None, deadline)
                 continue
 
             if response.is_redirect or response.is_permanent_redirect:
-                target = response.headers.get("Location", "")
-                url = urllib.parse.urljoin(url, target)
-                host = self._check_url(url)  # re-validated on every hop
-                limiter = self._limiters.get(host)
-                params = None
-                continue
-
-            if response.status_code in RETRYABLE_STATUS:
-                last = HttpError(
-                    f"{response.status_code} from {url}",
-                    status=response.status_code,
-                    transient=True,
+                self._follow_redirect(
+                    state, response.status_code, response.headers.get("Location", "")
                 )
-                self._sleep_before_retry(attempt, response.headers.get("Retry-After"), deadline)
                 continue
 
-            if not response.ok:
-                # A malformed query will not fix itself; fail fast and say why.
-                raise HttpError(
-                    f"{response.status_code} from {url}: {response.text[:300]}",
-                    status=response.status_code,
+            parsed, retry_error = self._interpret_response(
+                response, state.url, parse, retry_on_error=retry_on_error
+            )
+            if retry_error is not None:
+                last = retry_error
+                retry_after = (
+                    response.headers.get("Retry-After")
+                    if response.status_code in RETRYABLE_STATUS
+                    else None
                 )
-
-            body = response.text
-            try:
-                parsed = parse(body)
-            except ValueError as exc:
-                # An HTML error page where JSON was promised is transient at EBI.
-                last = HttpError(f"Unparseable body from {url}: {exc}", transient=True)
-                self._sleep_before_retry(attempt, None, deadline)
+                self._sleep_before_retry(attempt, retry_after, deadline)
                 continue
 
-            self._cache_write(cache_path, parsed if not isinstance(parsed, str) else body)
+            self._cache_write(cache_path, parsed if not isinstance(parsed, str) else response.text)
             return parsed
 
         status = getattr(last, "status", None)
@@ -380,7 +507,7 @@ class HttpClient:
             else ""
         )
         raise HttpError(
-            f"{method} {url} failed after {self.max_retries} attempts "
+            f"{state.method} {state.url} failed after {self.max_retries} attempts "
             f"within {budget:g}s: {last}.{hint}",
             status=status,
             transient=True,
@@ -389,12 +516,7 @@ class HttpClient:
     @staticmethod
     def _sleep_before_retry(attempt: int, retry_after: str | None, deadline: float) -> None:
         """Back off, preferring the server's own Retry-After when it sends one."""
-        delay: float | None = None
-        if retry_after:
-            try:
-                delay = float(retry_after)
-            except ValueError:
-                delay = None
+        delay = _parse_retry_after(retry_after)
         if delay is None:
             delay = min(DEFAULT_BACKOFF_BASE**attempt, DEFAULT_BACKOFF_CAP)
             # Non-cryptographic retry jitter to avoid thundering herds.
